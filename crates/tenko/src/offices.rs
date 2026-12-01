@@ -30,7 +30,7 @@
 //! **4 口とも admin だけ** (filing ([`crate::filing`]) と同じ判定。`X-User-Role` が admin でなければ 403 `{"error": "forbidden"}`)。
 //! 判定の点呼の方法がこの所属で決まるので、届出の設定と同じ強さにする。この表は dev の軸を持たない。
 
-use alc_core_wasm::{AuthUser, TenantId};
+use alc_core_wasm::{AuthUser, DeviceDevSlot, TenantId};
 use alc_worker_db::{PgClient, TenantTx, TxOutput};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -590,12 +590,16 @@ fn error(word: &'static str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": word }))).into_response()
 }
 
+/// 一覧は admin と運行管理者席の鍵 (`X-Device-Role: device-tenko-manager`) が読める。席の IT点呼の画面が
+/// 遠隔点呼の試験で相手の営業所を選び、その営業所の端末の拠点カメラを出すため。
+/// 書き込み 3 口は admin だけのまま
 async fn list_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Extension(dev): Extension<DeviceDevSlot>,
     auth_user: Option<Extension<AuthUser>>,
 ) -> Response {
-    if !is_admin(&auth_user) {
+    if !is_admin(&auth_user) && !dev.is_tenko_manager() {
         return forbidden();
     }
     let mut pg = state.pg.lock().await;

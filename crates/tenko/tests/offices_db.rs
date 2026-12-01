@@ -205,6 +205,23 @@ async fn offices_crud() {
     }
     assert_eq!(count("tenko_offices", t).await, 0);
 
+    // 運行管理者席の鍵は一覧だけ読める (書き込み 3 口は 403 のまま)
+    let seat = [("X-Device-Role", "device-tenko-manager")];
+    let got = call_with(&app, "GET", PATH, Some(t), &seat, None).await;
+    assert_eq!(got.status, 200);
+    for (method, path, body) in [
+        ("POST", PATH, Some(json!({ "name": "書かれない" }))),
+        ("PUT", one.as_str(), Some(json!({ "name": "書かれない" }))),
+        ("DELETE", one.as_str(), None),
+    ] {
+        let got = call_with(&app, method, path, Some(t), &seat, body).await;
+        assert_eq!(
+            (got.status, got.json()),
+            (403, json!({ "error": "forbidden" }))
+        );
+    }
+    assert_eq!(count("tenko_offices", t).await, 0);
+
     // 何も無ければ空の営業所と、未削除の車両 (車両番号順)
     let got = call(&app, "GET", PATH, Some(t), None).await;
     assert_eq!(got.status, 200);
