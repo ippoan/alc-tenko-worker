@@ -3,7 +3,8 @@
 //! 車両の営業所と判定した運行管理者の所属営業所を比べて点呼の方法を決める (判定は alc-measurements-worker が書く)。
 //! この口はその所属を管理画面 (alc-app) から設定するためのもの。rust-alc-api には無い口。
 //!
-//! - `GET /tenko/offices` — `{"offices": [<営業所>], "vehicles": [<車両>]}`。営業所は名称順、車両は未削除を車両番号順
+//! - `GET /tenko/offices` — `{"offices": [<営業所>], "vehicles": [<車両>], "carins_bases": [..], "companies": [{"id", "name"}]}`。
+//!   営業所は名称順、車両は未削除を車両番号順、事業者は名称順 (別の事業者に同じ名称の営業所があるので、画面は事業者名を添えて出す)
 //! - `POST /tenko/offices` — 本文 `{"name", "company_name"?, "company_id"?, "address"?, "manager_ids"?, "vehicle_ids"?}` → 201 で営業所 1 件
 //! - `PUT /tenko/offices/{id}` — 同じ本文で全部置き換える (省略した `manager_ids`・`vehicle_ids` は空、`company_id` は null)。無ければ 404
 //! - `DELETE /tenko/offices/{id}` — 204。無ければ 404 (所属は表の外部キーで外れる)
@@ -113,12 +114,20 @@ pub struct Vehicle {
     pub office_id: Option<Uuid>,
 }
 
+/// 一覧の事業者 (営業所の `company_id` の名称を引くため。名称順)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompanyName {
+    pub id: Uuid,
+    pub name: String,
+}
+
 /// GET の応答
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OfficeList {
     pub offices: Vec<Office>,
     pub vehicles: Vec<Vehicle>,
     pub carins_bases: Vec<CarinsBaseCount>,
+    pub companies: Vec<CompanyName>,
 }
 
 impl TxOutput for OfficeList {}
@@ -221,6 +230,10 @@ pub mod sql {
     /// $1 tenant_id / $2 営業所の id (null なら全部)
     pub const MANAGERS: &str = "SELECT office_id, employee_id FROM alc_api.tenko_office_managers \
          WHERE tenant_id = $1 AND ($2::uuid IS NULL OR office_id = $2) ORDER BY office_id, employee_id";
+
+    /// 事業者の名称 (席の鍵は事業者の口を読めないので、一覧に添える)。$1 tenant_id
+    pub const COMPANY_NAMES: &str =
+        "SELECT id, name FROM alc_api.tenko_companies WHERE tenant_id = $1 ORDER BY name, id";
 
     /// 未削除の車両。$1 tenant_id
     pub const VEHICLES: &str = "SELECT id, registration_number, display_name, office_id FROM alc_api.maintenance_vehicles \
@@ -402,6 +415,7 @@ async fn load(tx: &TenantTx<'_>, tenant_id: Uuid, only: Option<Uuid>) -> Result<
         offices,
         vehicles,
         carins_bases: Vec::new(),
+        companies: Vec::new(),
     })
 }
 
@@ -419,6 +433,15 @@ pub async fn list(pg: &mut PgClient, tenant_id: Uuid) -> Result<OfficeList, Erro
                     user_name: r.get(1),
                     office_id: r.get(2),
                     vehicle_count: r.get(3),
+                })
+                .collect();
+            out.companies = tx
+                .query_typed(sql::COMPANY_NAMES, &[(&tenant_id, Type::UUID)])
+                .await?
+                .iter()
+                .map(|r| CompanyName {
+                    id: r.get(0),
+                    name: r.get(1),
                 })
                 .collect();
             Ok(out)
