@@ -230,6 +230,7 @@ async fn offices_crud() {
         json!({
             "offices": [],
             "carins_bases": [],
+            "companies": [],
             "vehicles": [
                 { "id": v1, "registration_number": "架空 100 あ 1", "display_name": "1号車", "office_id": null },
                 { "id": v2, "registration_number": "架空 100 あ 2", "display_name": null, "office_id": null },
@@ -555,6 +556,11 @@ async fn offices_company() {
     let list = call(&app, "GET", PATH, Some(t), None).await.json();
     assert_eq!(list["offices"][0]["company_id"], json!(c1));
     assert_eq!(list["offices"][1]["company_id"], json!(null));
+    // 事業者の名称が一覧に添えてある (名称順。他テナントの事業者は出ない)
+    assert_eq!(
+        list["companies"],
+        json!([{ "id": c2, "name": "架空グループ株式会社" }, { "id": c1, "name": "架空運輸株式会社" }])
+    );
 
     // PUT で付け替える
     let put = call(
