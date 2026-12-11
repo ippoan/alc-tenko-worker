@@ -101,3 +101,7 @@ path = "crates/tenko/src/mail.rs"
 # Refs ippoan/alc-app-s3#352)
 [[files]]
 path = "crates/tenko/src/it_pending.rs"
+
+# IT点呼の席の運行管理者の交代の記録 (tests/seat_managers_db.rs)
+[[files]]
+path = "crates/tenko/src/seat_managers.rs"

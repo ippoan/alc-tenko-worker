@@ -75,7 +75,10 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   置き場の trait (`FileStore`) は crate、R2 の実装は `src/r2.rs` (wasm 専用)。R2 の future は Send でないので `tenant_tx` の中で await しない。
 - **点呼の届出の申請の下書き** (`filings.rs`、`/api/tenko/filings*`、admin だけ、migration 215): 営業所は `tenko_offices` の写し、
   PATCH (到達番号を付ける) は同じ transaction で `tenko_filing_archive_companies` に追記 (ON CONFLICT DO NOTHING)、下書き (到達番号なし) だけ消せる。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 22・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 3・offices_db 7・overdue_db 4・records_db 3・schedules_db 4・views_db 3)
+- **IT点呼の席の運行管理者の交代の記録** (`seat_managers.rs`、`/api/tenko/seat-manager-changes`、alc-migrations 247。追記だけの表):
+  POST は**運行管理者席の鍵だけ** (席 = auth-worker が付ける `X-Device-Id`。直前と同じ人なら書かない)、GET は **admin だけ**
+  (営業所は読む時点の `tenko_office_devices` で引く)。dev端末の席の行は `dev = true` で残す (dev の軸の RLS は持たない)。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 24・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 3・offices_db 7・overdue_db 4・records_db 3・schedules_db 4・seat_managers_db 3・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。
