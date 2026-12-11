@@ -54,6 +54,7 @@ pub mod offices;
 pub mod overdue;
 pub mod records;
 pub mod schedules;
+pub mod seat_managers;
 pub mod settings;
 pub mod webhooks;
 
@@ -128,6 +129,7 @@ pub fn router() -> Router<AppState> {
         .merge(filing_archives::router())
         .merge(filings::router())
         .merge(offices::router())
+        .merge(seat_managers::router())
         .merge(companies::router())
         .merge(consignments::router())
         .merge(call::tenant_router())
