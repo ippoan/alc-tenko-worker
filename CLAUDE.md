@@ -4,7 +4,7 @@
 path・method・JSON の形・status は rust と同じ (alc-app の管理画面・キオスク・点呼の電話のアプリがそのまま使う)。
 直下 = Worker (wasm 専用)、`crates/tenko/` = 口・SQL。W7 は 4 段 (オーナーの決定): W7-0 使われていない口の整理 /
 W7a 読み取りと管理 / W7b webhook の送信 (点呼のセッションは alc-measurements-worker へ移した) /
-**W7c 予定超過の確認を Cron Trigger (毎分) へ (通知済みの印を先に付けた行だけ送る)**。点呼の記録の入口は worker 移行の後に
+**W7c 予定超過の確認を Cron Trigger (毎時 0 分) へ (通知済みの印を先に付けた行だけ送る)**。点呼の記録の入口は worker 移行の後に
 測定の口 (alc-measurements-worker) へ一本化する (オーナーの決定。段の口はそれまでのつなぎ)。
 構造は `.claude/skills/alc-tenko-worker-map`、口の一覧は README。auth-worker の振り分け (`ALC_BINDING_ROUTES`) は別の PR。
 
@@ -48,7 +48,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   Service Binding で渡す。**`/api` の外に置く** (auth-worker は `/api/...` しか渡さないので外から届かない。振り分けの表にも載せない)。
   種類は `EVENT_TYPES` の 4 つ、payload の `tenant_id` はヘッダーのテナントと一致 (でなければ 400)、dev端末の要求は積まない。
   積んだ控え (`outbox`) を応答の後の `deliver_all` で送る。
-- **予定超過の確認** (`overdue.rs`、W7c): `src/lib.rs` の `scheduled` (wrangler.toml の `[triggers]` = 毎分、**本番だけ**。triggers は env に
+- **予定超過の確認** (`overdue.rs`、W7c): `src/lib.rs` の `scheduled` (wrangler.toml の `[triggers]` = 毎時 0 分、**本番だけ**。triggers は env に
   継承されるので env.staging / env.local は `crons = []`、check-exposure.sh が検査) から `overdue::run`。未通知の超過した予定を持つテナントを
   SECURITY DEFINER の関数で引き、**通知済みの印を先に付ける UPDATE** (`sql::CLAIM`) が返した予定だけを `deliver` で送る (2 つの実行が
   重なっても 1 回だけ。rust は読む → 印 → 送るで重なると 2 回送りえた)。超過 = 時刻 + テナントの分数 を過ぎても点呼が完了していない (未消費、または消費したセッションが completed・cancelled 以外)。分数は CLAIM の中で引く。dev の軸は立てない。

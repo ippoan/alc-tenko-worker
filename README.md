@@ -5,7 +5,7 @@ alc の点呼 (tenko) の Cloudflare Worker `alc-tenko`。rust-alc-api (Cloud Ru
 
 W7a は読み取りと管理、W7b は webhook の送信、W7c は予定超過の確認 (点呼のセッション `/api/tenko/sessions*` は
 ippoan/alc-measurements-worker へ移した。Refs ippoan/rust-alc-api#680)
-(Cron Trigger で毎分・本番だけ。通知済みの印を先に付けた予定だけ `tenko_overdue` の webhook で送る)。
+(Cron Trigger で毎時 (0 分)・本番だけ。通知済みの印を先に付けた予定だけ `tenko_overdue` の webhook で送る)。
 
 ## 口 (path・method・JSON の形・status は rust-alc-api と同じ)
 

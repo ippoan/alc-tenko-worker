@@ -1,5 +1,5 @@
 //! 予定超過の確認 (W7c、Refs ippoan/rust-alc-api#680)。rust の `alc-tenko` の overdue.rs・repo/overdue.rs と、
-//! `src/main.rs` の 60 秒のループの写し。worker は Cron Trigger (毎分、本番だけ) の `scheduled` から [`run`] を呼ぶ。
+//! `src/main.rs` の 60 秒のループの写し。worker は Cron Trigger (毎時 0 分、本番だけ) の `scheduled` から [`run`] を呼ぶ。
 //!
 //! - 未通知の超過した予定を持つテナントを、SECURITY DEFINER の関数 `list_tenko_overdue_tenants()` (migration 212) で
 //!   横断して引く (nil のテナントの transaction)。**webhook の設定の有無は見ない** (設定の無いテナントにもメールで知らせる。
@@ -157,7 +157,7 @@ pub fn payload(tenant_id: Uuid, s: &Overdue, now_ms: i64) -> Value {
     })
 }
 
-/// 1 回の確認 (Cron から毎分)。テナントごとに印を付けて、メール (`mailer`) と webhook で送る。
+/// 1 回の確認 (Cron から毎時 0 分)。テナントごとに印を付けて、メール (`mailer`) と webhook で送る。
 /// DB の失敗は固定の語でログに出し、次へ進む
 pub async fn run(
     pg: Arc<Mutex<PgClient>>,
