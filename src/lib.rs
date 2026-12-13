@@ -135,7 +135,7 @@ async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> Result<Response<Body
 
 /// 定時実行 (wrangler.toml の `[triggers]`、本番だけ)。cron の式で分ける:
 /// - `it_pending::CRON` (毎朝 06:00 日本時間) — IT点呼 の判定待ちのまとめを notify のグループ「点呼の異常」へ (crates/tenko の `it_pending::run`)
-/// - それ以外 (毎分) — 予定超過の確認 (crates/tenko の `overdue::run`。webhook と、同じグループへのメール)
+/// - それ以外 (毎時 0 分) — 予定超過の確認 (crates/tenko の `overdue::run`。webhook と、同じグループへのメール)
 ///
 /// 送り終えるまで待つ (rust は Cloud Run の中の 60 秒のループだった)
 #[event(scheduled)]

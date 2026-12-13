@@ -15,7 +15,7 @@
 //! - [`driver_info`] — 乗務員情報 (点呼で見せる 8 つの項目)
 //! - [`call`] — 点呼の電話 (番号・乗務員の管理と、アプリからの登録・点呼の位置の記録)
 //! - [`deliver`] — webhook の送信 (口は [`deliver::Outbox`] に積み、worker が応答の後に `ctx.wait_until` で送る。W7b)
-//! - [`overdue`] — 予定超過の確認 (worker の Cron Trigger が毎分呼ぶ。通知済みの印を先に付けた予定だけ送る。W7c)
+//! - [`overdue`] — 予定超過の確認 (worker の Cron Trigger が毎時 (0 分) 呼ぶ。通知済みの印を先に付けた予定だけ送る。W7c)
 //! - [`filing`] — 点呼の届出・自動点呼機器の認定申請に差し込む値 (事業者ごとに 1 行。admin だけ)
 //! - [`filings`] — 点呼の届出の申請の下書きと到達番号 (admin だけ。営業所は点呼の営業所の写し。Refs ippoan/alc-app#676)
 //! - [`filing_archives`] — e-Gov で出した点呼の届出の申請データ (zip) の保管 (R2。admin だけ。置き場が無ければ 503)
