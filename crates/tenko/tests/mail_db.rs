@@ -1,17 +1,19 @@
 //! 点呼の異常のメール (Refs ippoan/alc-app#676) を実 DB で通す: 宛先の SQL (notify のグループ「点呼の異常」) と、
-//! 口 (`/internal/webhooks/fire`) が積んだ控えから中断・日常点検の NG だけを 1 人 1 通ずつ送ること。
+//! 口 (`/internal/webhooks/fire`) が積んだ控えから中断・日常点検の NG だけを 1 人 1 通ずつ送ること。遠隔点呼への切り替え
+//! (`tenko_escalated`) はメールだけで、webhook は送らないこと。
 //! 接続は本番の worker と同じ実行用ロール `alc_api_rt` (RLS が効く)。
 
 mod support;
 
 use std::sync::{Arc, Mutex as StdMutex};
 
+use futures_util::future::BoxFuture;
 use serde_json::json;
 use support::{
     broken_client, call, call_with, client_as, notify_group, notify_member, rt_client, tenant,
     FakeMailer, READ_ONLY_ROLE,
 };
-use tenko::deliver::Event;
+use tenko::deliver::{deliver_all, Event, HttpResult, Sender, Sleeper, WebhookHttp};
 use tenko::mail::{notify, notify_all, recipients, Recipients, SharedMailer, GROUP};
 use uuid::Uuid;
 
@@ -159,6 +161,107 @@ async fn fired_anomalies_are_mailed_once_per_recipient() {
         );
     }
     assert!(logs.lock().unwrap().is_empty());
+}
+
+/// webhook の外向きの HTTP の偽物 (呼ばれたら控える)
+#[derive(Default)]
+struct FakeHttp {
+    sent: StdMutex<Vec<String>>,
+}
+
+impl WebhookHttp for FakeHttp {
+    fn post<'a>(
+        &'a self,
+        _url: &'a str,
+        _headers: Vec<(&'static str, String)>,
+        body: String,
+    ) -> BoxFuture<'a, HttpResult> {
+        self.sent.lock().unwrap().push(body);
+        Box::pin(async { Ok((200, "ok".into())) })
+    }
+}
+
+struct NoSleep;
+
+impl Sleeper for NoSleep {
+    fn sleep(&self, _secs: u64) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// 測定の口が渡す遠隔点呼への切り替えは、グループ「点呼の異常」の宛先へ 1 人 1 通のメールだけ
+/// (webhook は送らない・設定を引きに行かない)。dev端末の要求は積まない
+#[tokio::test]
+async fn fired_tenko_escalated_is_mailed_not_webhooked() {
+    let app = support::app().await;
+    let t = tenant().await;
+    let g = notify_group(t, GROUP).await;
+    let (a, b) = (addr(t, "a"), addr(t, "b"));
+    notify_member(t, g, Some(&a), true).await;
+    notify_member(t, g, Some(&b), true).await;
+
+    let body = Some(json!({
+        "event_type": "tenko_escalated",
+        "payload": {
+            "event": "tenko_escalated",
+            "timestamp": "2026-12-13T22:10:00Z",
+            "tenant_id": t,
+            "data": {
+                "session_id": Uuid::new_v4(),
+                "employee_id": Uuid::new_v4(),
+                "employee_name": "切替 五郎",
+                "tenko_type": "pre_operation",
+                "reason": "体温が平時の値の許容幅を超えている",
+                "temperature": 37.8,
+                "baseline_temperature": 36.4,
+            }
+        }
+    }));
+    let uri = "/internal/webhooks/fire";
+    assert_eq!(
+        call(&app, "POST", uri, Some(t), body.clone()).await.status,
+        202
+    );
+    let dev = call_with(&app, "POST", uri, Some(t), &[("X-Device-Dev", "1")], body).await;
+    assert_eq!(dev.status, 202);
+
+    let events = app.outbox.take();
+    assert_eq!(events.len(), 1);
+    let mailer = Arc::new(FakeMailer::default());
+    let got = notify_all(&app.pg, Some(&shared(&mailer)), &sink(&app.logs), &events).await;
+    assert_eq!(got, (2, 0));
+    for to in [&a, &b] {
+        let mails = mailer.sent_to(to);
+        assert_eq!(mails.len(), 1);
+        assert_eq!(mails[0].subject, "【点呼の異常】遠隔点呼に切り替えました");
+        assert!(mails[0].body.contains("乗務員: 切替 五郎\n"));
+        assert!(mails[0].body.contains("点呼の種類: 乗務前\n"));
+        assert!(mails[0]
+            .body
+            .contains("日時: 2026-12-14 07:10 (日本時間)\n"));
+        assert!(mails[0]
+            .body
+            .contains("理由: 体温が平時の値の許容幅を超えている\n"));
+        assert!(mails[0].body.contains("体温: 37.8 ℃ (平時の値: 36.4 ℃)\n"));
+        assert!(!mails[0].body.contains("血圧"));
+    }
+
+    // webhook は送らない: 切れた接続を渡しても設定を引きに行かない (ログが出ない)・HTTP も呼ばない
+    let http = Arc::new(FakeHttp::default());
+    let logs: Logs = Arc::default();
+    deliver_all(
+        Arc::new(futures_util::lock::Mutex::new(broken_client().await)),
+        Sender {
+            http: http.clone(),
+            sleeper: Arc::new(NoSleep),
+        },
+        sink(&logs),
+        events,
+    )
+    .await;
+    assert!(http.sent.lock().unwrap().is_empty());
+    assert!(logs.lock().unwrap().is_empty());
+    assert!(app.logs().is_empty());
 }
 
 /// 送らない理由と失敗はログ 1 行 (固定の語)。1 人に送れなくてもほかの宛先へは送る。テナントごとに宛先を引く

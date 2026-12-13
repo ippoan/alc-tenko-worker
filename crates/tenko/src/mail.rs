@@ -4,13 +4,16 @@
 //! アルコール検知メール (`crates/measurements/src/alert.rs`)。宛先は notify の既存の表 (`notify_groups`・
 //! `notify_recipient_groups`・`notify_recipients`) から引き、専用の表は作らない。
 //!
-//! 送る種類は 4 つ ([`compose`] が件名・本文を組めるもの。ほかの種類は送らない):
+//! 送る種類は 5 つ ([`compose`] が件名・本文を組めるもの。ほかの種類は送らない):
 //! - `tenko_interrupted` (中断)・`inspection_ng` (日常点検の NG) — 測定の口が [`crate::fire`] に渡し、口が
 //!   tenant の一致と dev端末の除外を通して [`crate::deliver::Outbox`] に積んだ控え。worker が応答の後に
 //!   [`notify_all`] で送る (webhook の送信と同じ控え。dev端末の要求・テナントの違う payload は積まれないので送らない)
 //! - `tenko_overdue` (遅延) — [`crate::overdue::run`] が通知済みの印を先に付けた予定だけ (同じ予定に 2 回送らない)
 //! - `it_tenko_pending` (IT点呼 の着信 = 運行管理者の判定待ち。Refs ippoan/alc-app-s3#352) — 測定の口が判定待ちの IT点呼 を
 //!   新しく作ったときに [`crate::fire`] へ渡す (1 件 1 回)。**メールだけ** ([`MAIL_ONLY`]。webhook の種類には無い)
+//! - `tenko_escalated` (遠隔点呼への切り替え。自動点呼で血圧・体温が平時の値の許容幅を外れたとき。認定要件 11
+//!   「安全な運転ができないおそれ → 直ちに運行管理者へ通知」) — 測定の口が切り替えたときに [`crate::fire`] へ渡す。
+//!   **メールだけ** ([`MAIL_ONLY`]。webhook の種類には無い)
 //!
 //! 毎朝の判定待ちのまとめ ([`crate::it_pending`]) も、同じグループへ [`send_to_group`] で送る。
 //!
@@ -43,9 +46,19 @@ pub const UNKNOWN: &str = "不明";
 /// IT点呼 の着信 (判定待ちの IT点呼 ができた) の種類
 pub const IT_TENKO_PENDING: &str = "it_tenko_pending";
 
+/// 遠隔点呼への切り替え (血圧・体温が平時の値の許容幅を外れた) の種類
+pub const TENKO_ESCALATED: &str = "tenko_escalated";
+
 /// メールだけで知らせる種類 (webhook の設定の種類 (`webhook_configs.event_type` の CHECK) に無いので、webhook の送信
 /// ([`crate::deliver::deliver_all`]) は飛ばす)
-pub const MAIL_ONLY: [&str; 1] = [IT_TENKO_PENDING];
+pub const MAIL_ONLY: [&str; 2] = [IT_TENKO_PENDING, TENKO_ESCALATED];
+
+/// 遠隔点呼への切り替えのメールに載せる値 (表示, 測った値の鍵, 平時の値の鍵, 単位)。この順で並べる
+pub const ESCALATED_VALUES: [(&str, &str, &str, &str); 3] = [
+    ("最高血圧", "systolic", "baseline_systolic", " mmHg"),
+    ("最低血圧", "diastolic", "baseline_diastolic", " mmHg"),
+    ("体温", "temperature", "baseline_temperature", " ℃"),
+];
 
 /// 送信の段の失敗。持つのは段の名前だけ (宛先・本文・ランタイムのエラー文を持たない)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +284,28 @@ pub fn compose(event: &Event) -> Option<(String, String)> {
             lines.push(format!("拠点: {}", or_unknown(text(data, "location"))));
             lines.push("IT点呼 の画面で応答し、判定を保存してください。".to_owned());
             "IT点呼 の着信がありました (運行管理者の判定待ち)"
+        }
+        TENKO_ESCALATED => {
+            lines.push(format!("乗務員: {name}"));
+            lines.push(format!("点呼の種類: {}", tenko_type(data)));
+            lines.push(format!(
+                "日時: {} (日本時間)",
+                jst(p.get("timestamp").and_then(Value::as_str))
+            ));
+            if let Some(reason) = text(data, "reason") {
+                lines.push(format!("理由: {}", one_line(reason)));
+            }
+            // 測った値が無い項目は行ごと出さない。平時の値が無ければ測った値だけ
+            let number = |key: &str| data.get(key).filter(|v| v.is_number());
+            for (label, key, baseline, unit) in ESCALATED_VALUES {
+                if let Some(v) = number(key) {
+                    let base = number(baseline)
+                        .map(|b| format!(" (平時の値: {b}{unit})"))
+                        .unwrap_or_default();
+                    lines.push(format!("{label}: {v}{unit}{base}"));
+                }
+            }
+            "遠隔点呼に切り替えました"
         }
         _ => return None,
     };
@@ -549,6 +584,70 @@ mod tests {
         assert!(body.contains("開始: 2026-11-18 08:05 (日本時間)\n"));
         assert!(body.contains("拠点: 不明\n"));
         assert!(body.contains("点呼の種類: 不明\n"));
+    }
+
+    #[test]
+    fn escalated_has_reason_and_values_with_baselines() {
+        let e = Event::new(
+            "tenko_escalated",
+            json!({
+                "timestamp": "2026-12-13T22:10:00Z",
+                "data": {
+                    "session_id": "00000000-0000-0000-0000-000000000000",
+                    "employee_id": "00000000-0000-0000-0000-000000000001",
+                    "employee_name": "切替 五郎",
+                    "tenko_type": "pre_operation",
+                    "reason": "体温が平時の値の\n許容幅を超えている",
+                    "systolic": 150,
+                    "diastolic": 95,
+                    "temperature": 37.8,
+                    "baseline_systolic": 128,
+                    "baseline_diastolic": 82,
+                    "baseline_temperature": 36.4,
+                }
+            }),
+        );
+        let (subject, body) = compose(&e).unwrap();
+        assert_eq!(subject, "【点呼の異常】遠隔点呼に切り替えました");
+        assert_eq!(
+            body,
+            "遠隔点呼に切り替えました。\n\n\
+             乗務員: 切替 五郎\n\
+             点呼の種類: 乗務前\n\
+             日時: 2026-12-14 07:10 (日本時間)\n\
+             理由: 体温が平時の値の 許容幅を超えている\n\
+             最高血圧: 150 mmHg (平時の値: 128 mmHg)\n\
+             最低血圧: 95 mmHg (平時の値: 82 mmHg)\n\
+             体温: 37.8 ℃ (平時の値: 36.4 ℃)\n\n\
+             このメールは自動点呼の記録から送っています。\n"
+        );
+    }
+
+    #[test]
+    fn escalated_without_values_omits_their_lines() {
+        // 名前・時刻・理由・値が無い。平時の値だけの項目・数でない値は行を出さない。平時の値が無ければ測った値だけ
+        let e = Event::new(
+            "tenko_escalated",
+            json!({
+                "data": {
+                    "temperature": 38.1,
+                    "systolic": null,
+                    "baseline_systolic": 128,
+                    "diastolic": "95",
+                }
+            }),
+        );
+        let (subject, body) = compose(&e).unwrap();
+        assert_eq!(subject, "【点呼の異常】遠隔点呼に切り替えました");
+        assert_eq!(
+            body,
+            "遠隔点呼に切り替えました。\n\n\
+             乗務員: 不明\n\
+             点呼の種類: 不明\n\
+             日時: 不明 (日本時間)\n\
+             体温: 38.1 ℃\n\n\
+             このメールは自動点呼の記録から送っています。\n"
+        );
     }
 
     #[test]

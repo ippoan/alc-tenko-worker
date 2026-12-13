@@ -46,7 +46,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   3 回 × 7 秒 + 待ち 1 秒 + 5 秒 = 最長 27 秒で、`wait_until` の上限 = 応答の後 30 秒に収める)。
 - **webhook を預かる口** (`fire.rs`、`POST /internal/webhooks/fire`): 点呼の段を進める測定の口 (alc-measurements-worker) が
   Service Binding で渡す。**`/api` の外に置く** (auth-worker は `/api/...` しか渡さないので外から届かない。振り分けの表にも載せない)。
-  種類は `EVENT_TYPES` の 4 つ、payload の `tenant_id` はヘッダーのテナントと一致 (でなければ 400)、dev端末の要求は積まない。
+  種類は `EVENT_TYPES` の 6 つ、payload の `tenant_id` はヘッダーのテナントと一致 (でなければ 400)、dev端末の要求は積まない。
   積んだ控え (`outbox`) を応答の後の `deliver_all` で送る。
 - **予定超過の確認** (`overdue.rs`、W7c): `src/lib.rs` の `scheduled` (wrangler.toml の `[triggers]` = 毎時 0 分、**本番だけ**。triggers は env に
   継承されるので env.staging / env.local は `crons = []`、check-exposure.sh が検査) から `overdue::run`。未通知の超過した予定を持つテナントを
@@ -62,6 +62,9 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
     `list_it_tenko_pending_tenants()` (migration 217) で引き、0 件のテナントには送らない。送った印は付けない (1 日 1 回の cron に任せる)。
   - 着信 (`mail.rs` の `it_tenko_pending`): 測定の口が判定待ちの IT点呼 を新しく作ったときに `fire` へ渡す。**メールだけ**
     (`mail::MAIL_ONLY`。webhook の設定の種類に無いので `deliver_all` は飛ばす)。
+- **遠隔点呼への切り替えのメール** (`mail.rs` の `tenko_escalated`。認定要件 11「安全な運転ができないおそれ → 直ちに運行管理者へ通知」):
+  測定の口が血圧・体温の平時の値の許容幅外れで遠隔点呼へ切り替えたときに `fire` へ渡す。**メールだけ** (`mail::MAIL_ONLY`)、
+  宛先は同じグループ「点呼の異常」。測った値・平時の値は在る項目だけ載せる。
 - **点呼の事業者・受委託** (`companies.rs`・`consignments.rs`、`/api/tenko/companies`・`/api/tenko/consignments`、admin だけ。alc-migrations 214。Refs ippoan/alc-app#676):
   事業者は営業所 (`tenko_offices.company_id`) の振り分けと `is_self` (1 テナント 1 行。付け替えは同じ transaction) を持つ。受委託は
   委託 → 受託の営業所の組で、2 つの事業者が付いていて別であること・到達番号の形・期間 (両方か両方空、5 年未満) を worker が検める。
@@ -78,7 +81,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
 - **IT点呼の席の運行管理者の交代の記録** (`seat_managers.rs`、`/api/tenko/seat-manager-changes`、alc-migrations 247。追記だけの表):
   POST は**運行管理者席の鍵だけ** (席 = auth-worker が付ける `X-Device-Id`。直前と同じ人なら書かない)、GET は **admin だけ**
   (営業所は読む時点の `tenko_office_devices` で引く)。dev端末の席の行は `dev = true` で残す (dev の軸の RLS は持たない)。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 24・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 3・offices_db 7・overdue_db 4・records_db 3・schedules_db 4・seat_managers_db 3・views_db 3)
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 26・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 4・offices_db 7・overdue_db 4・records_db 3・schedules_db 4・seat_managers_db 3・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。
