@@ -75,9 +75,16 @@ pub mod sql {
         " ORDER BY r.recorded_at DESC LIMIT $7 OFFSET $8"
     );
 
+    /// 記録時のセッションの JSON (`record_data`) の `measurement_id` (UUID の形のときだけ。ほかは NULL で、測定を引かない)。
+    /// 記録は改ざん防止で更新できないので、血圧の測定時刻は記録に足さず CSV のたびに測定から引く
+    pub const MEASUREMENT_ID: &str = "CASE WHEN r.record_data->>'measurement_id' ~* \
+         '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+         THEN (r.record_data->>'measurement_id')::uuid END";
+
     /// CSV (全件)。判定・理由・確認の方法・判定した人の名前・代替措置は、記録に紐づく判定の表 (alc-migrations 220。
     /// 追記だけ) の最新の行から引く。その表に行が無い記録 (220 より前の判定・判定なし) はセッションと社員から引く。
-    /// 末尾に最初の行の判定・理由・判定した人・時刻と、最新の行の時刻を足す (要件 22「最初と最新が残る」。Refs ippoan/alc-app#722)
+    /// 末尾に最初の行の判定・理由・判定した人・時刻と、最新の行の時刻を足す (要件 22「最初と最新が残る」。Refs ippoan/alc-app#722)。
+    /// 最後に記録の測定の血圧の時刻・医療の測定の時刻 (測定は同じテナントの行だけ。Refs ippoan/alc-app#676)
     pub const CSV: &str = concatcp!(
         "SELECT ",
         RECORD_COLUMNS,
@@ -86,7 +93,8 @@ pub mod sql {
          CASE WHEN j.id IS NULL THEN s.manager_judgment_method ELSE j.method END, \
          CASE WHEN j.id IS NULL THEN e.name ELSE j.judged_by_name END, \
          j.alternative_measure, \
-         f.judgment, f.reason, f.judged_by_name, f.created_at, j.created_at \
+         f.judgment, f.reason, f.judged_by_name, f.created_at, j.created_at, \
+         m.bp_measured_at, m.medical_measured_at \
          FROM alc_api.tenko_records r \
          LEFT JOIN alc_api.tenko_sessions s ON s.id = r.session_id AND s.tenant_id = r.tenant_id \
          LEFT JOIN alc_api.employees e ON e.id = s.manager_judgment_by AND e.tenant_id = r.tenant_id \
@@ -96,7 +104,9 @@ pub mod sql {
          LEFT JOIN LATERAL (SELECT jf.judgment, jf.reason, jf.judged_by_name, jf.created_at \
              FROM alc_api.tenko_record_judgments jf WHERE jf.tenant_id = r.tenant_id AND jf.record_id = r.id \
              ORDER BY jf.created_at, jf.id LIMIT 1) f ON true \
-         WHERE ",
+         LEFT JOIN alc_api.measurements m ON m.tenant_id = r.tenant_id AND m.id = ",
+        MEASUREMENT_ID,
+        " WHERE ",
         WHERE,
         " ORDER BY r.recorded_at DESC"
     );
@@ -236,6 +246,28 @@ fn inspection(v: Option<&serde_json::Value>) -> String {
     .unwrap_or_default()
 }
 
+/// 血圧の測定元: 測定台で事前に測った血圧を点呼に写した
+pub const BP_SOURCE_PRIOR: &str = "事前測定";
+/// 血圧の測定元: 点呼のときに測った
+pub const BP_SOURCE_AT_TENKO: &str = "点呼時";
+
+/// 血圧の測定時刻と測定元 (Refs ippoan/alc-app#676)。血圧の値が無い記録 (業務後点呼など) は両方空欄。
+/// 測定台の血圧を写した測定は `bp_measured_at` が入り、医療の測定の時刻 (体温) と違う → 「事前測定」。
+/// それ以外 (`bp_measured_at` が無い古い測定・同じ時刻) は「点呼時」で、時刻は医療の測定の時刻
+pub fn bp_source(r: &TenkoRecord) -> (String, String) {
+    if r.systolic.is_none() && r.diastolic.is_none() {
+        return (String::new(), String::new());
+    }
+    let source = match r.bp_measured_at {
+        Some(bp) if Some(bp) != r.medical_measured_at => BP_SOURCE_PRIOR,
+        _ => BP_SOURCE_AT_TENKO,
+    };
+    (
+        time(r.bp_measured_at.or(r.medical_measured_at)),
+        source.to_string(),
+    )
+}
+
 fn opt<T: ToString>(v: Option<T>) -> String {
     v.map_or(String::new(), |v| v.to_string())
 }
@@ -245,8 +277,8 @@ fn time(v: Option<DateTime<Utc>>) -> String {
 }
 
 /// CSV の見出し (rust の 39 列 + 自己点検表の 8 列。record_data から読む 9 列のあとに、安全の判定の基準値との差 3 列
-/// (業務前 二十三 ヌ。`safety_judgment.medical_diffs`))
-pub const CSV_HEADER: [&str; 52] = [
+/// (業務前 二十三 ヌ。`safety_judgment.medical_diffs`))、判定の最初と最新の 5 列、血圧の測定時刻・測定元の 2 列
+pub const CSV_HEADER: [&str; 54] = [
     "record_id",
     "employee_name",
     "tenko_type",
@@ -299,12 +331,15 @@ pub const CSV_HEADER: [&str; 52] = [
     "first_manager_judgment_by_name",
     "first_manager_judged_at",
     "manager_judged_at",
+    "bp_measured_at",
+    "bp_source",
 ];
 
 /// 記録 1 件の CSV の行
 pub fn csv_row(r: &TenkoRecord) -> Vec<String> {
     let [illness, fatigue, sleep] = declaration(r.self_declaration.as_ref());
     let (judgment_status, judgment_items) = judgment(r.safety_judgment.as_ref());
+    let (bp_at, bp_from) = bp_source(r);
     vec![
         r.id.to_string(),
         r.employee_name.clone(),
@@ -361,6 +396,8 @@ pub fn csv_row(r: &TenkoRecord) -> Vec<String> {
         r.first_judgment_by_name.clone().unwrap_or_default(),
         time(r.first_judged_at),
         time(r.latest_judged_at),
+        bp_at,
+        bp_from,
     ]
 }
 

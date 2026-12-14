@@ -130,6 +130,12 @@ pub struct TenkoRecord {
     pub first_judged_at: Option<DateTime<Utc>>,
     #[serde(skip)]
     pub latest_judged_at: Option<DateTime<Utc>>,
+    /// 記録の測定 (`record_data` の `measurement_id`) の血圧の時刻 (alc-migrations 222。測定台の血圧を写したときだけ入る) と
+    /// 医療の測定の時刻。CSV の「血圧の測定時刻・測定元」だけが引き、JSON には出さない (Refs ippoan/alc-app#676)
+    #[serde(skip)]
+    pub bp_measured_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    pub medical_measured_at: Option<DateTime<Utc>>,
 }
 
 /// 記録の列 (別名 `r` の表から)。[`record`] がこの順に読む
@@ -142,7 +148,7 @@ pub const RECORD_COLUMNS: &str = "r.id, r.tenant_id, r.session_id, r.employee_id
      r.resumed_at, r.resume_reason";
 
 /// [`RECORD_COLUMNS`] の後ろに判定の 5 欄 (judgment, reason, method, by_name, alternative_measure) と、最初の判定の 4 欄
-/// (judgment, reason, by_name, 時刻)・最新の判定の時刻を足した行なら `with_judgment`
+/// (judgment, reason, by_name, 時刻)・最新の判定の時刻、測定の血圧の時刻・医療の測定の時刻を足した行なら `with_judgment`
 pub fn record(r: &Row, with_judgment: bool) -> TenkoRecord {
     let judgment = |i: usize| -> Option<String> {
         if with_judgment {
@@ -197,6 +203,8 @@ pub fn record(r: &Row, with_judgment: bool) -> TenkoRecord {
         first_judgment_by_name: judgment(42),
         first_judged_at: if with_judgment { r.get(43) } else { None },
         latest_judged_at: if with_judgment { r.get(44) } else { None },
+        bp_measured_at: if with_judgment { r.get(45) } else { None },
+        medical_measured_at: if with_judgment { r.get(46) } else { None },
     }
 }
 

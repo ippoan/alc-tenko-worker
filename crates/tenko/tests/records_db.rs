@@ -238,7 +238,7 @@ async fn csv_reads_judgment_and_rewrites_method() {
     assert_eq!(&got.body[..3], &[0xEF, 0xBB, 0xBF]);
     let text = String::from_utf8(got.body[3..].to_vec()).unwrap();
     let mut rdr = csv::Reader::from_reader(text.as_bytes());
-    assert_eq!(rdr.headers().unwrap().len(), 52);
+    assert_eq!(rdr.headers().unwrap().len(), 54);
     assert_eq!(
         rdr.headers()
             .unwrap()
@@ -256,7 +256,9 @@ async fn csv_reads_judgment_and_rewrites_method() {
             "first_manager_judgment_reason",
             "first_manager_judgment_by_name",
             "first_manager_judged_at",
-            "manager_judged_at"
+            "manager_judged_at",
+            "bp_measured_at",
+            "bp_source"
         ]
     );
     let h = rdr.headers().unwrap().clone();
@@ -347,4 +349,92 @@ async fn csv_reads_judgment_and_rewrites_method() {
     )
     .await;
     assert_eq!(String::from_utf8(one.body).unwrap().lines().count(), 2);
+}
+
+/// 測定 1 件 (血圧の時刻・医療の測定の時刻) を足して id を返す
+async fn measurement(t: uuid::Uuid, e: uuid::Uuid, bp_at: &str, medical_at: &str) -> uuid::Uuid {
+    admin()
+        .await
+        .query_one(
+            &format!(
+                "INSERT INTO alc_api.measurements (tenant_id, employee_id, status, systolic, diastolic, \
+                 bp_measured_at, medical_measured_at) \
+                 VALUES ($1, $2, 'completed', 120, 80, {bp_at}, {medical_at}) RETURNING id"
+            ),
+            &[&t, &e],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// 血圧の測定時刻・測定元 (Refs ippoan/alc-app#676): 測定台で事前に測った血圧を写した点呼は「事前測定」、
+/// 点呼のときに測った (bp_measured_at が NULL・医療の測定と同じ時刻) は「点呼時」、血圧の無い記録は空欄。
+/// 別テナントの測定は引かない
+#[tokio::test]
+async fn csv_bp_source() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    let e = employee(t, "血圧 一郎").await;
+    let eo = employee(other, "他社 次郎").await;
+    let prior = measurement(t, e, "'2026-11-01T21:00:00Z'", "'2026-11-01T23:30:00Z'").await;
+    let at_tenko = measurement(t, e, "NULL", "'2026-11-02T23:30:00Z'").await;
+    let same = measurement(t, e, "'2026-11-03T23:30:00Z'", "'2026-11-03T23:30:00Z'").await;
+    let foreign = measurement(
+        other,
+        eo,
+        "'2026-11-04T21:00:00Z'",
+        "'2026-11-04T23:30:00Z'",
+    )
+    .await;
+    let bp = [("systolic", "120"), ("diastolic", "80")];
+    for (mid, at, with_bp) in [
+        (Some(prior), "2026-11-01T23:31:00Z", true),
+        (Some(at_tenko), "2026-11-02T23:31:00Z", true),
+        (Some(same), "2026-11-03T23:31:00Z", true),
+        // 別テナントの測定 id を持つ記録 (JOIN しない → 点呼時・医療の時刻も空)
+        (Some(foreign), "2026-11-04T23:31:00Z", true),
+        // 血圧なし (業務後点呼)
+        (Some(prior), "2026-11-05T09:00:00Z", false),
+        // 測定 id が UUID の形でない記録
+        (None, "2026-11-06T09:00:00Z", true),
+    ] {
+        let s = session(t, e, "自動点呼", "completed", false, None).await;
+        let data = match mid {
+            Some(m) => format!("'{{\"measurement_id\": \"{m}\"}}'"),
+            None => r#"'{"measurement_id": "x"}'"#.to_string(),
+        };
+        let mut extra: Vec<(&str, &str)> = vec![("record_data", data.as_str())];
+        if with_bp {
+            extra.extend(bp);
+        } else {
+            extra.push(("tenko_type", "'post_operation'"));
+        }
+        record(t, s, e, at, false, &extra).await;
+    }
+
+    let got = call(&app, "GET", "/api/tenko/records/csv", Some(t), None).await;
+    assert_eq!(got.status, 200);
+    let text = String::from_utf8(got.body[3..].to_vec()).unwrap();
+    let mut rdr = csv::Reader::from_reader(text.as_bytes());
+    let rows: Vec<(String, String)> = rdr
+        .records()
+        .map(|r| {
+            let r = r.unwrap();
+            (r[52].to_string(), r[53].to_string())
+        })
+        .collect();
+    let p = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(
+        rows,
+        vec![
+            p("", "点呼時"),
+            p("", ""),
+            p("", "点呼時"),
+            p("2026-11-03T23:30:00+00:00", "点呼時"),
+            p("2026-11-02T23:30:00+00:00", "点呼時"),
+            p("2026-11-01T21:00:00+00:00", "事前測定"),
+        ]
+    );
 }
