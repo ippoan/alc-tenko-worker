@@ -123,7 +123,7 @@ async fn seat_manager_changes_flow() {
         ),
         (
             Some("seat-1"),
-            json!({ "employee_id": a, "method": "face" }),
+            json!({ "employee_id": a, "method": "password" }),
             "invalid_method",
         ),
         (
@@ -194,7 +194,7 @@ async fn seat_manager_changes_flow() {
         t,
         Some("seat-2"),
         true,
-        json!({ "employee_id": b, "method": "card" }),
+        json!({ "employee_id": b, "method": "face" }),
     )
     .await;
     assert_eq!(got.status, 201);
@@ -243,7 +243,7 @@ async fn seat_manager_changes_flow() {
     assert_eq!(
         seat2,
         vec![json!({
-            "device_id": "seat-2", "offices": [], "method": "card", "dev": true,
+            "device_id": "seat-2", "offices": [], "method": "face", "dev": true,
             "employee": { "id": b, "name": "架空 運行管理者B", "code": "9002" },
             "previous_employee": null,
         })]
