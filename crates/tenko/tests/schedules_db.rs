@@ -365,7 +365,10 @@ async fn settings_get_put() {
     let got = call(&app, "GET", "/api/tenko/settings", Some(t), None).await;
     assert_eq!(
         (got.status, got.json()),
-        (200, json!({ "overdue_minutes": 60 }))
+        (
+            200,
+            json!({ "overdue_minutes": 60, "vitals_auto_remote": false })
+        )
     );
 
     for bad in [0, -5, 1441] {
@@ -395,7 +398,7 @@ async fn settings_get_put() {
         call(&app, "GET", "/api/tenko/settings", Some(t), None)
             .await
             .json(),
-        json!({ "overdue_minutes": 60 })
+        json!({ "overdue_minutes": 60, "vitals_auto_remote": false })
     );
 
     // 境界ちょうどは通り、upsert (行が在っても置き換わる)
@@ -408,13 +411,78 @@ async fn settings_get_put() {
             Some(json!({ "overdue_minutes": m })),
         )
         .await;
-        assert_eq!((r.status, r.json()), (200, json!({ "overdue_minutes": m })));
+        assert_eq!(
+            (r.status, r.json()),
+            (
+                200,
+                json!({ "overdue_minutes": m, "vitals_auto_remote": false })
+            )
+        );
     }
     assert_eq!(
         call(&app, "GET", "/api/tenko/settings", Some(t), None)
             .await
             .json(),
-        json!({ "overdue_minutes": 90 })
+        json!({ "overdue_minutes": 90, "vitals_auto_remote": false })
+    );
+
+    // 企業オプション「自動で遠隔点呼へ」: 送れば変わり、省略すれば今の値のまま (分数だけ送る画面を壊さない)
+    let r = call(
+        &app,
+        "PUT",
+        "/api/tenko/settings",
+        Some(t),
+        Some(json!({ "overdue_minutes": 90, "vitals_auto_remote": true })),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            200,
+            json!({ "overdue_minutes": 90, "vitals_auto_remote": true })
+        )
+    );
+    let r = call(
+        &app,
+        "PUT",
+        "/api/tenko/settings",
+        Some(t),
+        Some(json!({ "overdue_minutes": 45 })),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            200,
+            json!({ "overdue_minutes": 45, "vitals_auto_remote": true })
+        )
+    );
+    let r = call(
+        &app,
+        "PUT",
+        "/api/tenko/settings",
+        Some(t),
+        Some(json!({ "overdue_minutes": 45, "vitals_auto_remote": "yes" })),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()["error"].clone()),
+        (400, json!("invalid_body"))
+    );
+    let r = call(
+        &app,
+        "PUT",
+        "/api/tenko/settings",
+        Some(t),
+        Some(json!({ "overdue_minutes": 90, "vitals_auto_remote": false })),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            200,
+            json!({ "overdue_minutes": 90, "vitals_auto_remote": false })
+        )
     );
     let rows: i64 = admin()
         .await
@@ -431,7 +499,7 @@ async fn settings_get_put() {
         call(&app, "GET", "/api/tenko/settings", Some(other), None)
             .await
             .json(),
-        json!({ "overdue_minutes": 60 })
+        json!({ "overdue_minutes": 60, "vitals_auto_remote": false })
     );
     // テナントのヘッダーが無ければ 401
     assert_eq!(
