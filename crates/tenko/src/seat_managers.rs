@@ -1,12 +1,12 @@
 //! IT点呼の席の運行管理者の交代の記録 (alc-migrations 247 の `tenko_seat_manager_changes`。追記だけの表)。
 //! rust-alc-api には無い口。
 //!
-//! IT点呼の受け画面 (alc-app の `TenkoItAdminView`) は「この席の運行管理者」を社員番号・カード・指静脈で登録し、
+//! IT点呼の受け画面 (alc-app の `TenkoItAdminView`) は「この席の運行管理者」を社員番号・カード・指静脈・顔認証で登録し、
 //! 席 (ブラウザ) に覚えさせる。その登録のたびに 1 行残し、システム管理者が「いつ・どの席 (営業所) で・誰から誰に」
 //! 代わったかを見る。
 //!
 //! - `POST /tenko/seat-manager-changes` — **運行管理者席の鍵だけ** (`X-Device-Role: device-tenko-manager`)。
-//!   本文 `{"employee_id", "method"}` (`method` は `code` = 社員番号 / `card` = IC カード・免許証 / `vein` = 指静脈)。
+//!   本文 `{"employee_id", "method"}` (`method` は `code` = 社員番号 / `card` = IC カード・免許証 / `vein` = 指静脈 / `face` = 社員番号 + 顔認証。alc-migrations 257)。
 //!   席は auth-worker が付ける `X-Device-Id` (token の sub)。直前の運行管理者はこの席の最新の行から引く。
 //!   直前と同じ人なら書かずに 200 `{"changed": false}`、代われば 201 `{"changed": true, "id"}`。
 //!   検める欄: 本文 `invalid_body` / 方法 `invalid_method` / 席の id が無い・形が違う `invalid_device` /
@@ -46,7 +46,7 @@ pub const DEFAULT_LIMIT: i64 = 200;
 /// 一覧の件数の上限
 pub const MAX_LIMIT: i64 = 1000;
 /// 登録のしかた
-pub const METHODS: &[&str] = &["code", "card", "vein"];
+pub const METHODS: &[&str] = &["code", "card", "vein", "face"];
 
 /// POST の本文
 #[derive(Debug, Deserialize)]
