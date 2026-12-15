@@ -136,6 +136,14 @@ pub struct TenkoRecord {
     pub bp_measured_at: Option<DateTime<Utc>>,
     #[serde(skip)]
     pub medical_measured_at: Option<DateTime<Utc>>,
+    /// 本人確認の顔写真・監視カメラの切り出し・吹きかけの録画があるか (`records::sql::MEDIA_FLAGS`)。CSV だけが引き、
+    /// JSON には出さない。一覧では false
+    #[serde(skip)]
+    pub identity_has_face_photo: bool,
+    #[serde(skip)]
+    pub identity_has_clip: bool,
+    #[serde(skip)]
+    pub blow_has_video: bool,
 }
 
 /// 記録の列 (別名 `r` の表から)。[`record`] がこの順に読む
@@ -148,7 +156,7 @@ pub const RECORD_COLUMNS: &str = "r.id, r.tenant_id, r.session_id, r.employee_id
      r.resumed_at, r.resume_reason";
 
 /// [`RECORD_COLUMNS`] の後ろに判定の 5 欄 (judgment, reason, method, by_name, alternative_measure) と、最初の判定の 4 欄
-/// (judgment, reason, by_name, 時刻)・最新の判定の時刻、測定の血圧の時刻・医療の測定の時刻を足した行なら `with_judgment`
+/// (judgment, reason, by_name, 時刻)・最新の判定の時刻、測定の血圧の時刻・医療の測定の時刻、写真・録画の印 3 つを足した行なら `with_judgment`
 pub fn record(r: &Row, with_judgment: bool) -> TenkoRecord {
     let judgment = |i: usize| -> Option<String> {
         if with_judgment {
@@ -205,6 +213,9 @@ pub fn record(r: &Row, with_judgment: bool) -> TenkoRecord {
         latest_judged_at: if with_judgment { r.get(44) } else { None },
         bp_measured_at: if with_judgment { r.get(45) } else { None },
         medical_measured_at: if with_judgment { r.get(46) } else { None },
+        identity_has_face_photo: with_judgment && r.get::<_, bool>(47),
+        identity_has_clip: with_judgment && r.get::<_, bool>(48),
+        blow_has_video: with_judgment && r.get::<_, bool>(49),
     }
 }
 

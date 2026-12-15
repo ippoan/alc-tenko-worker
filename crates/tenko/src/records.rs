@@ -3,7 +3,8 @@
 //! - `GET /tenko/records` (`?employee_id=&tenko_type=&status=&tenko_method=&device_id=&office_id=&date_from=&date_to=&page=&per_page=`)
 //!   — 一覧 (記録の新しい順)。端末・営業所は記録の測定 (`record_data` の `measurement_id`) の端末で絞る (Refs ippoan/alc-app#676)
 //!   期間 (`date_from`・`date_to`) は点呼の開始 (セッションの `started_at`。NULL なら記録の時刻) で比べる
-//! - `GET /tenko/records/csv` — 同じ絞り込みの全件の CSV (BOM 付き)。判定 (運行管理者の OK/NG・理由・判定した人の名前・
+//! - `GET /tenko/records/csv` — 同じ絞り込みの全件の CSV (BOM 付き。時刻は日本時間 (+09:00) の RFC 3339)。
+//!   `?format=ja` で見出しと値を日本語にする (時刻の形は同じ。それ以外の値は既定の形式)。判定 (運行管理者の OK/NG・理由・判定した人の名前・
 //!   代替措置) は記録に紐づく判定の表 (alc-migrations 220。追記だけ) の最新の行から、無ければ点呼のセッションから引き、
 //!   対面で確定した IT点呼 は点呼方法を「対面点呼」に読み替える
 //!
@@ -17,7 +18,7 @@ use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use const_format::concatcp;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::types::Type;
@@ -50,6 +51,12 @@ pub struct RecordFilter {
     pub date_to: Option<DateTime<Utc>>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
+}
+
+/// CSV の形式の問い合わせ (`?format=ja`)
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FormatQuery {
+    pub format: Option<String>,
 }
 
 /// rust の `TenkoRecordsResponse`
@@ -114,7 +121,20 @@ pub mod sql {
     /// CSV (全件)。判定・理由・確認の方法・判定した人の名前・代替措置は、記録に紐づく判定の表 (alc-migrations 220。
     /// 追記だけ) の最新の行から引く。その表に行が無い記録 (220 より前の判定・判定なし) はセッションと社員から引く。
     /// 末尾に最初の行の判定・理由・判定した人・時刻と、最新の行の時刻を足す (要件 22「最初と最新が残る」。Refs ippoan/alc-app#722)。
-    /// 最後に記録の測定の血圧の時刻・医療の測定の時刻 (測定は同じテナントの行だけ。Refs ippoan/alc-app#676)
+    /// 最後に記録の測定の血圧の時刻・医療の測定の時刻 (測定は同じテナントの行だけ。Refs ippoan/alc-app#676) と [`MEDIA_FLAGS`]
+    /// 本人確認の顔写真・監視カメラの切り出し・吹きかけの録画があるかの印 (Refs ippoan/alc-app#676。ト・チ)。
+    /// 本人確認は記録のセッションの `tenko_identity_events` (alc-migrations 221)、切り出しは alc-cam の
+    /// `GET /tenko-identity` と同じ結び (`cam_clip_events` の `source_table = 'tenko_identity_events'`) で、
+    /// 取れた切り出し (`cam_clips.status = 'ready'`) だけを数える。吹きかけの録画は記録の測定 (`m`) の `video_url`
+    pub const MEDIA_FLAGS: &str = "EXISTS (SELECT 1 FROM alc_api.tenko_identity_events ti \
+             WHERE ti.tenant_id = r.tenant_id AND ti.session_id = r.session_id AND ti.face_photo_url IS NOT NULL), \
+         EXISTS (SELECT 1 FROM alc_api.tenko_identity_events ti \
+             JOIN alc_api.cam_clip_events ce ON ce.tenant_id = ti.tenant_id \
+                 AND ce.source_table = 'tenko_identity_events' AND ce.source_id = ti.id \
+             JOIN alc_api.cam_clips c ON c.tenant_id = ce.tenant_id AND c.id = ce.clip_id AND c.status = 'ready' \
+             WHERE ti.tenant_id = r.tenant_id AND ti.session_id = r.session_id), \
+         m.video_url IS NOT NULL";
+
     pub const CSV: &str = concatcp!(
         "SELECT ",
         RECORD_COLUMNS,
@@ -124,8 +144,9 @@ pub mod sql {
          CASE WHEN j.id IS NULL THEN e.name ELSE j.judged_by_name END, \
          j.alternative_measure, \
          f.judgment, f.reason, f.judged_by_name, f.created_at, j.created_at, \
-         m.bp_measured_at, m.medical_measured_at \
-         FROM alc_api.tenko_records r \
+         m.bp_measured_at, m.medical_measured_at, ",
+        MEDIA_FLAGS,
+        " FROM alc_api.tenko_records r \
          LEFT JOIN alc_api.tenko_sessions s ON s.id = r.session_id AND s.tenant_id = r.tenant_id \
          LEFT JOIN alc_api.employees e ON e.id = s.manager_judgment_by AND e.tenant_id = r.tenant_id \
          LEFT JOIN LATERAL (SELECT jj.id, jj.judgment, jj.reason, jj.method, jj.judged_by_name, jj.alternative_measure, jj.created_at \
@@ -217,13 +238,9 @@ fn record_data_str(record_data: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
-/// 自己申告の 3 欄 (bool の文字列。無ければ空欄)
-fn declaration(v: Option<&serde_json::Value>) -> [String; 3] {
-    let flag = |key: &str| {
-        v.and_then(|v| v.get(key))
-            .and_then(|b| b.as_bool())
-            .map_or(String::new(), |b| b.to_string())
-    };
+/// 自己申告の 3 欄 (無ければ None = 空欄)
+fn declaration(v: Option<&serde_json::Value>) -> [Option<bool>; 3] {
+    let flag = |key: &str| v.and_then(|v| v.get(key)).and_then(|b| b.as_bool());
     [flag("illness"), flag("fatigue"), flag("sleep_deprivation")]
 }
 
@@ -287,31 +304,138 @@ pub const BP_SOURCE_AT_TENKO: &str = "点呼時";
 /// 血圧の測定時刻と測定元 (Refs ippoan/alc-app#676)。血圧の値が無い記録 (業務後点呼など) は両方空欄。
 /// 測定台の血圧を写した測定は `bp_measured_at` が入り、医療の測定の時刻 (体温) と違う → 「事前測定」。
 /// それ以外 (`bp_measured_at` が無い古い測定・同じ時刻) は「点呼時」で、時刻は医療の測定の時刻
-pub fn bp_source(r: &TenkoRecord) -> (String, String) {
+pub fn bp_source(r: &TenkoRecord) -> (Option<DateTime<Utc>>, &'static str) {
     if r.systolic.is_none() && r.diastolic.is_none() {
-        return (String::new(), String::new());
+        return (None, "");
     }
     let source = match r.bp_measured_at {
         Some(bp) if Some(bp) != r.medical_measured_at => BP_SOURCE_PRIOR,
         _ => BP_SOURCE_AT_TENKO,
     };
-    (
-        time(r.bp_measured_at.or(r.medical_measured_at)),
-        source.to_string(),
-    )
+    (r.bp_measured_at.or(r.medical_measured_at), source)
 }
 
 fn opt<T: ToString>(v: Option<T>) -> String {
     v.map_or(String::new(), |v| v.to_string())
 }
 
+/// 時刻は日本時間 (+09:00) の RFC 3339 (形式によらない)。無ければ空欄
 fn time(v: Option<DateTime<Utc>>) -> String {
-    v.map_or(String::new(), |t| t.to_rfc3339())
+    v.map_or(String::new(), |t| {
+        t.with_timezone(&FixedOffset::east_opt(9 * 3600).expect("+09:00"))
+            .to_rfc3339()
+    })
+}
+
+/// CSV の形式。既定 = 英語の見出し・値のまま、`?format=ja` = 見出しと値を日本語に
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CsvFormat {
+    Default,
+    Ja,
+}
+
+impl CsvFormat {
+    /// `?format=` の値 (`ja` だけが日本語。ほかは既定)
+    pub fn from_query(v: Option<&str>) -> Self {
+        if v == Some("ja") {
+            Self::Ja
+        } else {
+            Self::Default
+        }
+    }
+
+    /// 真偽値: 既定は true / false、日本語は あり / なし。無ければ空欄
+    fn flag(self, v: Option<bool>) -> String {
+        match (self, v) {
+            (_, None) => String::new(),
+            (Self::Default, Some(b)) => b.to_string(),
+            (Self::Ja, Some(true)) => "あり".into(),
+            (Self::Ja, Some(false)) => "なし".into(),
+        }
+    }
+
+    /// 列挙の値: 日本語のときだけ表 (画面の表示名) で引く。表に無い値・空はそのまま
+    fn label(self, v: String, table: &[(&str, &str)]) -> String {
+        match self {
+            Self::Default => v,
+            Self::Ja => ja::lookup(v, table),
+        }
+    }
+}
+
+/// 日本語の CSV の見出しと値の表示名 (alc-app の画面と同じ語。Refs ippoan/alc-app#676)
+pub mod ja {
+    /// 表で引く (無ければそのまま)
+    pub fn lookup(v: String, table: &[(&str, &str)]) -> String {
+        table
+            .iter()
+            .find(|(k, _)| *k == v)
+            .map_or(v, |(_, l)| (*l).to_string())
+    }
+
+    /// 点呼種別 (alc-app の `tenkoTypeLabel`)
+    pub const TENKO_TYPE: &[(&str, &str)] = &[
+        ("pre_operation", "業務前"),
+        ("post_operation", "業務後"),
+        ("normal", "通常"),
+    ];
+    /// 状態 (alc-app の `tenkoStatusLabel`。取消は [`ABORT_CANCEL_REASONS`] で中止と取消に分ける)
+    pub const STATUS: &[(&str, &str)] = &[("completed", "完了"), ("interrupted", "中断")];
+    /// 中止 (乗務員の側の理由で止めた) として扱う取消の理由 (alc-app の `isTenkoAborted`)
+    pub const ABORT_CANCEL_REASONS: [&str; 2] = ["アルコール検知", "日常点検異常"];
+    /// 安全判定 (点呼の詳細の表示)
+    pub const SAFETY: &[(&str, &str)] = &[("pass", "合格"), ("fail", "不合格")];
+    /// 安全判定の不合格項目のうち自己申告 (点呼の詳細の `selfDeclarationLabel`)
+    pub const FAILED_ITEM: &[(&str, &str)] = &[
+        ("illness", "疾病"),
+        ("fatigue", "疲労"),
+        ("sleep_deprivation", "睡眠不足"),
+    ];
+    /// 運行管理者の判定・日常点検 (点呼の詳細の表示)
+    pub const OK_NG: &[(&str, &str)] = &[("ok", "OK"), ("ng", "NG")];
+    /// 車番の取得元 (点呼の詳細の `vehicleSourceLabel`)
+    pub const VEHICLE_SOURCE: &[(&str, &str)] = &[
+        ("carins", "車検証"),
+        ("schedule", "予定"),
+        ("manual", "入力"),
+    ];
+    /// 車検証の照合方法 (点呼の一覧の `carinsMatchedByLabel`)
+    pub const MATCHED_BY: &[(&str, &str)] = &[
+        ("cert_no", "管理番号"),
+        ("car_id", "車両 ID"),
+        ("none", "未登録"),
+    ];
+
+    /// 状態。取消は理由が中止の語なら「中止」、ほかは「取消」
+    pub fn status(status: String, cancel_reason: &str) -> String {
+        if status == "cancelled" {
+            if ABORT_CANCEL_REASONS.contains(&cancel_reason) {
+                "中止"
+            } else {
+                "取消"
+            }
+            .to_string()
+        } else {
+            lookup(status, STATUS)
+        }
+    }
+
+    /// アルコール判定 (alc-app の `alcoholResultLabel`。値が無ければ 0 とみなす)
+    pub fn alcohol(result: String, value: Option<f64>) -> String {
+        match result.as_str() {
+            "normal" | "pass" if value.unwrap_or(0.0) > 0.0 => "検知".into(),
+            "normal" | "pass" => "正常".into(),
+            "fail" | "over" => "検知".into(),
+            "error" => "測定エラー".into(),
+            _ => result,
+        }
+    }
 }
 
 /// CSV の見出し (rust の 39 列 + 自己点検表の 8 列。record_data から読む 9 列のあとに、安全の判定の基準値との差 3 列
-/// (業務前 二十三 ヌ。`safety_judgment.medical_diffs`))、判定の最初と最新の 5 列、血圧の測定時刻・測定元の 2 列
-pub const CSV_HEADER: [&str; 54] = [
+/// (業務前 二十三 ヌ。`safety_judgment.medical_diffs`))、判定の最初と最新の 5 列、血圧の測定時刻・測定元の 2 列、
+/// 本人確認の写真・録画と吹きかけの録画の有無の 3 列 ([`sql::MEDIA_FLAGS`])
+pub const CSV_HEADER: [&str; 57] = [
     "record_id",
     "employee_name",
     "tenko_type",
@@ -366,26 +490,106 @@ pub const CSV_HEADER: [&str; 54] = [
     "manager_judged_at",
     "bp_measured_at",
     "bp_source",
+    "identity_has_face_photo",
+    "identity_has_clip",
+    "blow_has_video",
+];
+
+/// 日本語の見出し ([`CSV_HEADER`] と同じ順。alc-app の `TENKO_CSV_HEADER_JA` の写し。括弧は自動点呼の告示の記録事項の項目)
+pub const CSV_HEADER_JA: [&str; 57] = [
+    "記録ID",
+    "乗務員 (業務前 要件20・23 のロ / 業務後 要件11・14 のロ)",
+    "点呼種別",
+    "区分 (業務前 要件20・23 のホ / 業務後 要件11・14 のホ)",
+    "状態",
+    "責任者 (運行管理者) (業務前 要件20・23 のイ / 業務後 要件11・14 のイ)",
+    "開始日時 (業務前 要件20・23 のニ / 業務後 要件11・14 のニ)",
+    "完了日時 (業務前 要件20・23 のニ / 業務後 要件11・14 のニ)",
+    "実施場所 (業務前 要件20・23 のリ / 業務後 要件11・14 のル)",
+    "アルコール判定 (業務前 要件20・23 のヘ / 業務後 要件11・14 のヘ)",
+    "アルコール値 (mg/L) (業務前 要件20・23 のヘ / 業務後 要件11・14 のヘ)",
+    "測定時の顔写真 (業務前 要件20・23 のト / 業務後 要件11・14 のト)",
+    "体温 (業務前 要件20・23 のヌ)",
+    "最高血圧 (業務前 要件20・23 のヌ)",
+    "最低血圧 (業務前 要件20・23 のヌ)",
+    "脈拍",
+    "指示事項 (業務前 要件20・23 のカ)",
+    "指示事項の確認日時 (業務前 要件20・23 のカ)",
+    "運行の状況 (車両・道路) (業務後 要件11・14 のリ)",
+    "交替する運転者への通告 (業務後 要件11・14 のヌ)",
+    "運行後報告 特記事項なし (業務後 要件11・14 のリ・ヌ)",
+    "自己申告 疾病 (業務前 要件20・23 のル)",
+    "自己申告 疲労 (業務前 要件20・23 のル)",
+    "自己申告 睡眠不足 (業務前 要件20・23 のル)",
+    "安全判定 (業務前 要件20・23 のヨ)",
+    "安全判定の不合格項目 (業務前 要件20・23 のヨ)",
+    "運行管理者の判定",
+    "判定の理由 (業務前 要件20・23 のタ)",
+    "判定した運行管理者",
+    "日常点検 (業務前 要件20・23 のヲ)",
+    "中断日時 (業務前 要件20・23 のヨ)",
+    "再開日時 (業務前 要件20・23 のヨ)",
+    "再開の理由 (業務前 要件20・23 のヨ)",
+    "記録日時",
+    "記録のハッシュ",
+    "車検証番号",
+    "車検証の車両ID",
+    "車検証の有効期限",
+    "車検証の照合方法",
+    "車番 (業務前 要件20・23 のハ / 業務後 要件11・14 のハ)",
+    "車番の取得元 (業務前 要件20・23 のハ / 業務後 要件11・14 のハ)",
+    "再開を判断した運行管理者 (業務前 要件20・23 のヨ)",
+    "中止・取消の理由 (業務前 要件20・23 のタ)",
+    "代わりの措置 (業務前 要件20・23 のタ)",
+    "体温の平時との差 (業務前 要件20・23 のヌ)",
+    "最高血圧の平時との差 (業務前 要件20・23 のヌ)",
+    "最低血圧の平時との差 (業務前 要件20・23 のヌ)",
+    "最初の判定",
+    "最初の判定の理由",
+    "最初に判定した運行管理者",
+    "最初の判定日時",
+    "判定日時",
+    "血圧の測定日時",
+    "血圧の測り方",
+    "本人確認の写真 (業務前 要件20・23 のト / 業務後 要件11・14 のト)",
+    "本人確認の録画 (業務前 要件20・23 のチ / 業務後 要件11・14 のチ)",
+    "吹きかけの録画 (業務前 要件20・23 のチ / 業務後 要件11・14 のチ)",
 ];
 
 /// 記録 1 件の CSV の行
-pub fn csv_row(r: &TenkoRecord) -> Vec<String> {
+pub fn csv_row(r: &TenkoRecord, f: CsvFormat) -> Vec<String> {
     let [illness, fatigue, sleep] = declaration(r.self_declaration.as_ref());
     let (judgment_status, judgment_items) = judgment(r.safety_judgment.as_ref());
+    let judgment_items = match f {
+        CsvFormat::Default => judgment_items,
+        CsvFormat::Ja => judgment_items
+            .split(';')
+            .map(|i| ja::lookup(i.to_string(), ja::FAILED_ITEM))
+            .collect::<Vec<_>>()
+            .join(";"),
+    };
     let (bp_at, bp_from) = bp_source(r);
+    let cancel_reason = record_data_str(&r.record_data, "cancel_reason");
+    let alcohol_result = r.alcohol_result.clone().unwrap_or_default();
     vec![
         r.id.to_string(),
         r.employee_name.clone(),
-        r.tenko_type.clone(),
+        f.label(r.tenko_type.clone(), ja::TENKO_TYPE),
         csv_tenko_method(&r.tenko_method, r.manager_judgment_method.as_deref()).to_string(),
-        r.status.clone(),
+        match f {
+            CsvFormat::Default => r.status.clone(),
+            CsvFormat::Ja => ja::status(r.status.clone(), &cancel_reason),
+        },
         r.responsible_manager_name.clone().unwrap_or_default(),
         time(r.started_at),
         time(r.completed_at),
         r.location.clone().unwrap_or_default(),
-        r.alcohol_result.clone().unwrap_or_default(),
+        match f {
+            CsvFormat::Default => alcohol_result,
+            CsvFormat::Ja => ja::alcohol(alcohol_result, r.alcohol_value),
+        },
         opt(r.alcohol_value),
-        r.alcohol_has_face_photo.to_string(),
+        f.flag(Some(r.alcohol_has_face_photo)),
         opt(r.temperature),
         opt(r.systolic),
         opt(r.diastolic),
@@ -394,29 +598,35 @@ pub fn csv_row(r: &TenkoRecord) -> Vec<String> {
         time(r.instruction_confirmed_at),
         r.report_vehicle_road_status.clone().unwrap_or_default(),
         r.report_driver_alternation.clone().unwrap_or_default(),
-        opt(r.report_no_report),
-        illness,
-        fatigue,
-        sleep,
-        judgment_status,
+        f.flag(r.report_no_report),
+        f.flag(illness),
+        f.flag(fatigue),
+        f.flag(sleep),
+        f.label(judgment_status, ja::SAFETY),
         judgment_items,
-        r.manager_judgment.clone().unwrap_or_default(),
+        f.label(r.manager_judgment.clone().unwrap_or_default(), ja::OK_NG),
         r.manager_judgment_reason.clone().unwrap_or_default(),
         r.manager_judgment_by_name.clone().unwrap_or_default(),
-        inspection(r.daily_inspection.as_ref()),
+        f.label(inspection(r.daily_inspection.as_ref()), ja::OK_NG),
         time(r.interrupted_at),
         time(r.resumed_at),
         r.resume_reason.clone().unwrap_or_default(),
-        r.recorded_at.to_rfc3339(),
+        time(Some(r.recorded_at)),
         r.record_hash.clone(),
         record_data_str(&r.record_data, "carins_cert_no"),
         record_data_str(&r.record_data, "carins_vehicle_id"),
         record_data_str(&r.record_data, "carins_expires_on"),
-        record_data_str(&r.record_data, "carins_matched_by"),
+        f.label(
+            record_data_str(&r.record_data, "carins_matched_by"),
+            ja::MATCHED_BY,
+        ),
         record_data_str(&r.record_data, "vehicle_number"),
-        record_data_str(&r.record_data, "vehicle_number_source"),
+        f.label(
+            record_data_str(&r.record_data, "vehicle_number_source"),
+            ja::VEHICLE_SOURCE,
+        ),
         record_data_str(&r.record_data, "resumed_by_name"),
-        record_data_str(&r.record_data, "cancel_reason"),
+        cancel_reason,
         // 代替措置は判定の表の最新の行にあればそれ、無ければ記録時の値 (取り消しの本文に付いたもの)
         r.judgment_alternative_measure
             .clone()
@@ -424,22 +634,29 @@ pub fn csv_row(r: &TenkoRecord) -> Vec<String> {
         diff(r.safety_judgment.as_ref(), "temperature_diff"),
         diff(r.safety_judgment.as_ref(), "systolic_diff"),
         diff(r.safety_judgment.as_ref(), "diastolic_diff"),
-        r.first_judgment.clone().unwrap_or_default(),
+        f.label(r.first_judgment.clone().unwrap_or_default(), ja::OK_NG),
         r.first_judgment_reason.clone().unwrap_or_default(),
         r.first_judgment_by_name.clone().unwrap_or_default(),
         time(r.first_judged_at),
         time(r.latest_judged_at),
-        bp_at,
-        bp_from,
+        time(bp_at),
+        bp_from.to_string(),
+        f.flag(Some(r.identity_has_face_photo)),
+        f.flag(Some(r.identity_has_clip)),
+        f.flag(Some(r.blow_has_video)),
     ]
 }
 
 /// 記録の CSV (見出し + 行、BOM 付き)。csv の writer はメモリの Vec に書くので失敗しない
-pub fn render_csv(records: &[TenkoRecord]) -> Vec<u8> {
+pub fn render_csv(records: &[TenkoRecord], f: CsvFormat) -> Vec<u8> {
     let mut wtr = csv::Writer::from_writer(vec![]);
-    wtr.write_record(CSV_HEADER).expect("csv to memory");
+    wtr.write_record(match f {
+        CsvFormat::Default => CSV_HEADER,
+        CsvFormat::Ja => CSV_HEADER_JA,
+    })
+    .expect("csv to memory");
     for r in records {
-        wtr.write_record(csv_row(r)).expect("csv to memory");
+        wtr.write_record(csv_row(r, f)).expect("csv to memory");
     }
     with_bom(wtr.into_inner().expect("csv to memory"))
 }
@@ -474,6 +691,7 @@ async fn csv_handler(
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Extension(dev): Extension<DeviceDevSlot>,
     Query(filter): Query<RecordFilter>,
+    Query(format): Query<FormatQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let mut pg = state.pg.lock().await;
     let records = list_for_csv(&mut pg, tenant_id, dev.get(), filter)
@@ -487,7 +705,7 @@ async fn csv_handler(
                 "attachment; filename=\"tenko_records.csv\"",
             ),
         ],
-        render_csv(&records),
+        render_csv(&records, CsvFormat::from_query(format.format.as_deref())),
     ))
 }
 
@@ -508,12 +726,9 @@ mod tests {
     fn csv_helpers_match_rust() {
         assert_eq!(
             declaration(Some(&json!({ "illness": true, "fatigue": false }))),
-            ["true".to_string(), "false".into(), String::new()]
+            [Some(true), Some(false), None]
         );
-        assert_eq!(
-            declaration(None),
-            [String::new(), String::new(), String::new()]
-        );
+        assert_eq!(declaration(None), [None, None, None]);
         assert_eq!(
             judgment(Some(
                 &json!({ "status": "fail", "failed_items": ["a", 1, "b"] })
@@ -527,5 +742,44 @@ mod tests {
         assert_eq!(inspection(None), "");
         assert_eq!(record_data_str(&json!({ "k": "v", "n": 1 }), "k"), "v");
         assert_eq!(record_data_str(&json!({ "n": 1 }), "n"), "");
+    }
+
+    #[test]
+    fn csv_format_ja_labels() {
+        use CsvFormat::{Default as D, Ja};
+        assert_eq!(CsvFormat::from_query(Some("ja")), Ja);
+        assert_eq!(CsvFormat::from_query(Some("en")), D);
+        assert_eq!(CsvFormat::from_query(None), D);
+        let t = "2026-12-14T03:25:51.5Z".parse::<DateTime<Utc>>().ok();
+        assert_eq!(time(t), "2026-12-14T12:25:51.500+09:00");
+        assert_eq!(time(None), "");
+        assert_eq!(
+            [
+                D.flag(Some(true)),
+                Ja.flag(Some(true)),
+                Ja.flag(Some(false)),
+                Ja.flag(None)
+            ],
+            ["true", "あり", "なし", ""]
+        );
+        assert_eq!(Ja.label("pre_operation".into(), ja::TENKO_TYPE), "業務前");
+        assert_eq!(Ja.label("other".into(), ja::TENKO_TYPE), "other");
+        assert_eq!(
+            D.label("pre_operation".into(), ja::TENKO_TYPE),
+            "pre_operation"
+        );
+        assert_eq!(ja::status("completed".into(), ""), "完了");
+        assert_eq!(ja::status("cancelled".into(), "アルコール検知"), "中止");
+        assert_eq!(ja::status("cancelled".into(), "体調不良"), "取消");
+        assert_eq!(
+            [
+                ja::alcohol("normal".into(), Some(0.05)),
+                ja::alcohol("pass".into(), None),
+                ja::alcohol("over".into(), Some(0.2)),
+                ja::alcohol("error".into(), None),
+                ja::alcohol("x".into(), None),
+            ],
+            ["検知", "正常", "検知", "測定エラー", "x"]
+        );
     }
 }

@@ -238,7 +238,7 @@ async fn csv_reads_judgment_and_rewrites_method() {
     assert_eq!(&got.body[..3], &[0xEF, 0xBB, 0xBF]);
     let text = String::from_utf8(got.body[3..].to_vec()).unwrap();
     let mut rdr = csv::Reader::from_reader(text.as_bytes());
-    assert_eq!(rdr.headers().unwrap().len(), 54);
+    assert_eq!(rdr.headers().unwrap().len(), 57);
     assert_eq!(
         rdr.headers()
             .unwrap()
@@ -258,7 +258,10 @@ async fn csv_reads_judgment_and_rewrites_method() {
             "first_manager_judged_at",
             "manager_judged_at",
             "bp_measured_at",
-            "bp_source"
+            "bp_source",
+            "identity_has_face_photo",
+            "identity_has_clip",
+            "blow_has_video"
         ]
     );
     let h = rdr.headers().unwrap().clone();
@@ -292,8 +295,8 @@ async fn csv_reads_judgment_and_rewrites_method() {
             "ok",
             "",
             "判定時 花子",
-            "2026-10-04T10:00:00+00:00",
-            "2026-10-04T11:00:00+00:00"
+            "2026-10-04T19:00:00+09:00",
+            "2026-10-04T20:00:00+09:00"
         )
     );
     // 判定の表に行が無い記録は空欄 (220 より前の判定・判定なし)
@@ -303,7 +306,8 @@ async fn csv_reads_judgment_and_rewrites_method() {
     assert_eq!(&rows[0][26], "");
     let r = &rows[1];
     assert_eq!(&r[3], "対面点呼");
-    assert_eq!(&r[7], "2026-10-05T09:01:00+00:00");
+    // 時刻は日本時間 (+09:00)
+    assert_eq!(&r[7], "2026-10-05T18:01:00+09:00");
     assert_eq!(&r[10], "0.05");
     assert_eq!(&r[12], "36.6");
     assert_eq!(&r[13], "120");
@@ -432,9 +436,9 @@ async fn csv_bp_source() {
             p("", "点呼時"),
             p("", ""),
             p("", "点呼時"),
-            p("2026-11-03T23:30:00+00:00", "点呼時"),
-            p("2026-11-02T23:30:00+00:00", "点呼時"),
-            p("2026-11-01T21:00:00+00:00", "事前測定"),
+            p("2026-11-04T08:30:00+09:00", "点呼時"),
+            p("2026-11-03T08:30:00+09:00", "点呼時"),
+            p("2026-11-02T06:00:00+09:00", "事前測定"),
         ]
     );
 }
@@ -647,4 +651,272 @@ async fn period_filters_by_session_start() {
     let mut rdr = csv::Reader::from_reader(text.as_bytes());
     let csv_ids: Vec<String> = rdr.records().map(|r| r.unwrap()[0].to_string()).collect();
     assert_eq!(csv_ids, vec![r_in.to_string(), r_null.to_string()]);
+}
+
+/// CSV の本文を BOM を剥いで読む (先頭の BOM も確かめる)
+async fn csv_body(
+    app: &support::App,
+    t: uuid::Uuid,
+    q: &str,
+) -> (Vec<String>, Vec<csv::StringRecord>) {
+    let got = call(
+        app,
+        "GET",
+        &format!("/api/tenko/records/csv{q}"),
+        Some(t),
+        None,
+    )
+    .await;
+    assert_eq!(got.status, 200, "{q}");
+    assert_eq!(&got.body[..3], &[0xEF, 0xBB, 0xBF], "{q}");
+    let text = String::from_utf8(got.body[3..].to_vec()).unwrap();
+    let mut rdr = csv::Reader::from_reader(text.as_bytes());
+    let headers = rdr.headers().unwrap().iter().map(str::to_string).collect();
+    (headers, rdr.records().map(|r| r.unwrap()).collect())
+}
+
+/// 本人確認の顔写真・監視カメラの切り出し・吹きかけの録画の有無 (Refs ippoan/alc-app#676 のト・チ)。
+/// 写真は本人確認の行の face_photo_url、切り出しは本人確認に結ばれた取れた (ready) 切り出しだけ、録画は記録の測定の video_url
+#[tokio::test]
+async fn csv_media_flags() {
+    let app = app().await;
+    let t = tenant().await;
+    let e = employee(t, "映像 一郎").await;
+    let adm = admin().await;
+    let camera: uuid::Uuid = adm
+        .query_one(
+            "INSERT INTO alc_api.cameras (tenant_id, name) VALUES ($1, 'カメラ1') RETURNING id",
+            &[&t],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    // 本人確認 1 件 (写真の有無) と、その切り出し (status) を足す
+    let identity = |s: uuid::Uuid,
+                    photo: Option<&'static str>,
+                    clip: Option<&'static str>,
+                    at: &'static str| {
+        let adm = &adm;
+        async move {
+            let ev: uuid::Uuid = adm
+                .query_one(
+                    "INSERT INTO alc_api.tenko_identity_events (tenant_id, session_id, employee_id, phase, face_photo_url, occurred_at) \
+                     VALUES ($1, $2, $3, 'start', $4, $5::text::timestamptz) RETURNING id",
+                    &[&t, &s, &e, &photo, &at],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if let Some(status) = clip {
+                let c: uuid::Uuid = adm
+                    .query_one(
+                        "INSERT INTO alc_api.cam_clips (tenant_id, camera_id, started_at, ended_at, r2_key, status) \
+                         VALUES ($1, $2, $3::text::timestamptz, $3::text::timestamptz + interval '20 seconds', 'k', $4) RETURNING id",
+                        &[&t, &camera, &at, &status],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                adm.execute(
+                    "INSERT INTO alc_api.cam_clip_events (tenant_id, camera_id, clip_id, source_table, source_id, kind, occurred_at) \
+                     VALUES ($1, $2, $3, 'tenko_identity_events', $4, 'tenko_identity', $5::text::timestamptz)",
+                    &[&t, &camera, &c, &ev, &at],
+                )
+                .await
+                .unwrap();
+            }
+        }
+    };
+    let video = |v: Option<&'static str>| {
+        let adm = &adm;
+        async move {
+            let m: uuid::Uuid = adm
+                .query_one(
+                    "INSERT INTO alc_api.measurements (tenant_id, employee_id, status, video_url) \
+                     VALUES ($1, $2, 'completed', $3) RETURNING id",
+                    &[&t, &e, &v],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            format!("'{{\"measurement_id\": \"{m}\"}}'")
+        }
+    };
+    // 全部あり: 写真の本人確認 + 写真なしの本人確認の取れた切り出し + 録画
+    let s1 = session(t, e, "自動点呼", "completed", false, None).await;
+    identity(
+        s1,
+        Some("r2://alc-media/x.jpg"),
+        None,
+        "2026-12-01T09:00:00Z",
+    )
+    .await;
+    identity(s1, None, Some("ready"), "2026-12-01T09:05:00Z").await;
+    let d1 = video(Some("r2://alc-media/v.webm")).await;
+    record(
+        t,
+        s1,
+        e,
+        "2026-12-01T09:10:00Z",
+        false,
+        &[("record_data", d1.as_str())],
+    )
+    .await;
+    // 全部なし: 写真なし・切り出しは失敗だけ・測定に録画なし
+    let s2 = session(t, e, "自動点呼", "completed", false, None).await;
+    identity(s2, None, Some("failed"), "2026-12-02T09:00:00Z").await;
+    let d2 = video(None).await;
+    record(
+        t,
+        s2,
+        e,
+        "2026-12-02T09:10:00Z",
+        false,
+        &[("record_data", d2.as_str())],
+    )
+    .await;
+    // 本人確認も測定も無い記録
+    let s3 = session(t, e, "自動点呼", "completed", false, None).await;
+    record(t, s3, e, "2026-12-03T09:10:00Z", false, &[]).await;
+
+    let flags = |rows: &[csv::StringRecord]| {
+        rows.iter()
+            .map(|r| (r[54].to_string(), r[55].to_string(), r[56].to_string()))
+            .collect::<Vec<_>>()
+    };
+    let f = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+    let (_, rows) = csv_body(&app, t, "").await;
+    assert_eq!(
+        flags(&rows),
+        vec![
+            f("false", "false", "false"),
+            f("false", "false", "false"),
+            f("true", "true", "true"),
+        ]
+    );
+    let (_, rows) = csv_body(&app, t, "?format=ja").await;
+    assert_eq!(
+        flags(&rows),
+        vec![
+            f("なし", "なし", "なし"),
+            f("なし", "なし", "なし"),
+            f("あり", "あり", "あり")
+        ]
+    );
+    // 一覧の JSON には出さない
+    let v = call(&app, "GET", "/api/tenko/records", Some(t), None)
+        .await
+        .json();
+    assert!(v["records"][0].get("identity_has_face_photo").is_none());
+}
+
+/// `?format=ja`: 見出し・値を日本語に (時刻の形は既定と同じ日本時間の RFC 3339。BOM 付き)。ほかの値は既定の形式。
+/// 既定の形式の時刻も日本時間 (+09:00) で、UTC の形が残らない
+#[tokio::test]
+async fn csv_format_ja() {
+    let app = app().await;
+    let t = tenant().await;
+    let e = employee(t, "日本 一郎").await;
+    let s1 = session(t, e, "自動点呼", "cancelled", false, None).await;
+    record(
+        t,
+        s1,
+        e,
+        "2026-12-01T15:30:00Z",
+        false,
+        &[
+            ("status", "'cancelled'"),
+            ("alcohol_result", "'pass'"),
+            ("alcohol_value", "0.1"),
+            ("report_no_report", "false"),
+            ("self_declaration", r#"'{"illness": true, "fatigue": false, "sleep_deprivation": false}'"#),
+            ("safety_judgment", r#"'{"status": "fail", "failed_items": ["illness", "temp"]}'"#),
+            ("daily_inspection", r#"'{"tires": "ng"}'"#),
+            (
+                "record_data",
+                r#"'{"cancel_reason": "アルコール検知", "vehicle_number_source": "carins", "carins_matched_by": "cert_no", "carins_expires_on": "2027-03-31"}'"#,
+            ),
+        ],
+    )
+    .await;
+    let s2 = session(t, e, "自動点呼", "cancelled", false, None).await;
+    record(
+        t,
+        s2,
+        e,
+        "2026-12-02T09:00:00Z",
+        false,
+        &[
+            ("tenko_type", "'post_operation'"),
+            ("status", "'cancelled'"),
+            ("record_data", r#"'{"cancel_reason": "体調不良"}'"#),
+        ],
+    )
+    .await;
+    let s3 = session(t, e, "自動点呼", "completed", false, None).await;
+    record(
+        t,
+        s3,
+        e,
+        "2026-12-03T09:00:00Z",
+        false,
+        &[("alcohol_result", "'normal'"), ("alcohol_value", "0")],
+    )
+    .await;
+
+    let (h, rows) = csv_body(&app, t, "?format=ja").await;
+    assert_eq!(h.len(), 57);
+    assert_eq!(h[0], "記録ID");
+    assert_eq!(
+        h[3],
+        "区分 (業務前 要件20・23 のホ / 業務後 要件11・14 のホ)"
+    );
+    assert_eq!(h[16], "指示事項 (業務前 要件20・23 のカ)");
+    assert_eq!(
+        h[56],
+        "吹きかけの録画 (業務前 要件20・23 のチ / 業務後 要件11・14 のチ)"
+    );
+    let (r3, r2, r1) = (&rows[0], &rows[1], &rows[2]);
+    // 種別・状態 (中止 / 取消 / 完了)
+    assert_eq!((&r1[2], &r1[4]), ("業務前", "中止"));
+    assert_eq!((&r2[2], &r2[4]), ("業務後", "取消"));
+    assert_eq!(&r3[4], "完了");
+    // アルコール (値が 0 より上の pass は検知)・真偽値
+    assert_eq!((&r1[9], &r3[9]), ("検知", "正常"));
+    assert_eq!(&r1[11], "なし");
+    assert_eq!(
+        (&r1[20], &r1[21], &r1[22], &r1[23]),
+        ("なし", "あり", "なし", "なし")
+    );
+    // 安全判定・不合格項目・日常点検・車番の取得元・照合方法。日付だけの列はそのまま
+    assert_eq!((&r1[24], &r1[25], &r1[29]), ("不合格", "疾病;temp", "NG"));
+    assert_eq!(
+        (&r1[40], &r1[38], &r1[37]),
+        ("車検証", "管理番号", "2027-03-31")
+    );
+    // 時刻は日本時間 (日付をまたぐ)
+    assert_eq!(&r1[33], "2026-12-02T00:30:00+09:00");
+    // 空は空のまま
+    assert_eq!((&r2[9], &r2[20], &r2[21]), ("", "", ""));
+
+    // 既定の形式 (format の値が ja 以外も) は英語のまま。時刻は日本時間
+    for q in ["", "?format=en"] {
+        let (h, rows) = csv_body(&app, t, q).await;
+        assert_eq!(
+            (h[0].as_str(), h[3].as_str()),
+            ("record_id", "tenko_method")
+        );
+        let r1 = &rows[2];
+        assert_eq!(
+            (&r1[2], &r1[4], &r1[9], &r1[21]),
+            ("pre_operation", "cancelled", "pass", "true")
+        );
+        assert_eq!(&r1[33], "2026-12-02T00:30:00+09:00");
+        for r in &rows {
+            assert!(
+                !r.iter().any(|c| c.ends_with('Z') || c.ends_with("+00:00")),
+                "{r:?}"
+            );
+        }
+    }
 }
