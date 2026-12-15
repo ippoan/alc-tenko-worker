@@ -4,19 +4,21 @@
 //! アルコール検知メール (`crates/measurements/src/alert.rs`)。宛先は notify の既存の表 (`notify_groups`・
 //! `notify_recipient_groups`・`notify_recipients`) から引き、専用の表は作らない。
 //!
-//! 送る種類は 5 つ ([`compose`] が件名・本文を組めるもの。ほかの種類は送らない):
+//! 送る種類は 7 つ ([`compose`] が件名・本文を組めるもの。ほかの種類は送らない):
 //! - `tenko_interrupted` (中断)・`inspection_ng` (日常点検の NG) — 測定の口が [`crate::fire`] に渡し、口が
 //!   tenant の一致と dev端末の除外を通して [`crate::deliver::Outbox`] に積んだ控え。worker が応答の後に
 //!   [`notify_all`] で送る (webhook の送信と同じ控え。dev端末の要求・テナントの違う payload は積まれないので送らない)
 //! - `tenko_overdue` (遅延) — [`crate::overdue::run`] が通知済みの印を先に付けた予定だけ (同じ予定に 2 回送らない)
 //! - `it_tenko_pending` (IT点呼 の着信 = 運行管理者の判定待ち。Refs ippoan/alc-app-s3#352) — 測定の口が判定待ちの IT点呼 を
 //!   新しく作ったときに [`crate::fire`] へ渡す (1 件 1 回)。**メールだけ** ([`MAIL_ONLY`]。webhook の種類には無い)
+//! - `remote_tenko_pending` (遠隔点呼 の着信 = 遠隔点呼が運行管理者の判定待ちになった)・`tenko_judged` (IT点呼・遠隔点呼 の
+//!   運行管理者の判定。OK でも NG でも、可否と理由まで) — 測定の口が [`crate::fire`] へ渡す。**メールだけ** ([`MAIL_ONLY`])
 //! - `tenko_escalated` (遠隔点呼への切り替え。自動点呼で血圧・体温が平時の値の許容幅を外れたとき。認定要件 11
 //!   「安全な運転ができないおそれ → 直ちに運行管理者へ通知」) — 測定の口が切り替えたときに [`crate::fire`] へ渡す。
 //!   **メールだけ** ([`MAIL_ONLY`]。webhook の種類には無い)
 //!
-//! 宛先のグループは種類で分ける ([`route`]): IT点呼 の着信 (`it_tenko_pending`) は知らせなので **「点呼通知」**
-//! ([`NOTICE_GROUP`]、件名は「【点呼通知】」)、ほかの 4 つは「点呼の異常」。毎朝の判定待ちのまとめ
+//! 宛先のグループは種類で分ける ([`route`]): IT点呼・遠隔点呼 の着信と判定 ([`NOTICE_KINDS`]) は知らせなので
+//! **「点呼通知」** ([`NOTICE_GROUP`]、件名は「【点呼通知】」)、ほかの 4 つは「点呼の異常」。毎朝の判定待ちのまとめ
 //! ([`crate::it_pending`]) も「点呼通知」へ [`send_to_group`] で送る。どちらのグループもテナントに無ければ送らない。
 //!
 //! 送るのは [`Mailer`] (worker では Cloudflare の `send_email` の binding、テストでは偽物)。無ければ (`None`) 送らない。
@@ -58,9 +60,23 @@ pub const IT_TENKO_PENDING: &str = "it_tenko_pending";
 /// 遠隔点呼への切り替え (血圧・体温が平時の値の許容幅を外れた) の種類
 pub const TENKO_ESCALATED: &str = "tenko_escalated";
 
+/// 遠隔点呼 の着信 (遠隔点呼が運行管理者の判定待ちになった) の種類
+pub const REMOTE_TENKO_PENDING: &str = "remote_tenko_pending";
+
+/// IT点呼・遠隔点呼 の運行管理者の判定 (OK でも NG でも) の種類
+pub const TENKO_JUDGED: &str = "tenko_judged";
+
 /// メールだけで知らせる種類 (webhook の設定の種類 (`webhook_configs.event_type` の CHECK) に無いので、webhook の送信
 /// ([`crate::deliver::deliver_all`]) は飛ばす)
-pub const MAIL_ONLY: [&str; 2] = [IT_TENKO_PENDING, TENKO_ESCALATED];
+pub const MAIL_ONLY: [&str; 4] = [
+    IT_TENKO_PENDING,
+    TENKO_ESCALATED,
+    REMOTE_TENKO_PENDING,
+    TENKO_JUDGED,
+];
+
+/// 「点呼通知」へ送る種類 (知らせ。ほかは「点呼の異常」)
+pub const NOTICE_KINDS: [&str; 3] = [IT_TENKO_PENDING, REMOTE_TENKO_PENDING, TENKO_JUDGED];
 
 /// 遠隔点呼への切り替えのメールに載せる値 (表示, 測った値の鍵, 平時の値の鍵, 単位)。この順で並べる
 pub const ESCALATED_VALUES: [(&str, &str, &str, &str); 3] = [
@@ -69,9 +85,9 @@ pub const ESCALATED_VALUES: [(&str, &str, &str, &str); 3] = [
     ("体温", "temperature", "baseline_temperature", " ℃"),
 ];
 
-/// 種類ごとの (宛先のグループ, 件名の接頭辞)。[`IT_TENKO_PENDING`] だけ「点呼通知」、ほかは「点呼の異常」
+/// 種類ごとの (宛先のグループ, 件名の接頭辞)。[`NOTICE_KINDS`] は「点呼通知」、ほかは「点呼の異常」
 pub fn route(kind: &str) -> (&'static str, &'static str) {
-    if kind == IT_TENKO_PENDING {
+    if NOTICE_KINDS.contains(&kind) {
         (NOTICE_GROUP, NOTICE_SUBJECT_PREFIX)
     } else {
         (GROUP, SUBJECT_PREFIX)
@@ -211,6 +227,15 @@ fn failed_item(item: &str) -> String {
     }
 }
 
+/// 運行管理者の判定の表示 (`ok` = 従事できる / `ng` = 従事できない。ほかは値そのもの、無ければ [`UNKNOWN`])
+fn judgment_label(value: Option<&str>) -> String {
+    match value {
+        Some("ok") => "従事できる".to_owned(),
+        Some("ng") => "従事できない".to_owned(),
+        other => or_unknown(other),
+    }
+}
+
 /// 日常点検の項目 (測定の口の `inspection` の鍵) と表示。この順で並べる
 pub const INSPECTION_ITEMS: [(&str, &str); 8] = [
     ("brakes", "ブレーキ"),
@@ -233,7 +258,7 @@ pub fn compose(event: &Event) -> Option<(String, String)> {
     let data = p.get("data").unwrap_or(&Value::Null);
     let name = text(data, "employee_name").map_or_else(|| UNKNOWN.to_owned(), one_line);
     let mut lines = vec![];
-    let title = match event.event_type {
+    let title: String = match event.event_type {
         "tenko_interrupted" => {
             lines.push(format!("乗務員: {name}"));
             lines.push(format!("点呼の種類: {}", tenko_type(data)));
@@ -257,7 +282,7 @@ pub fn compose(event: &Event) -> Option<(String, String)> {
             if !failed.is_empty() {
                 lines.push(format!("安全の判定で外れた項目: {}", failed.join("、")));
             }
-            "点呼が中断されました"
+            "点呼が中断されました".to_owned()
         }
         "inspection_ng" => {
             let inspection = data.get("inspection").unwrap_or(&Value::Null);
@@ -276,7 +301,7 @@ pub fn compose(event: &Event) -> Option<(String, String)> {
                 lines.push(format!("NG の項目: {}", ng.join("、")));
             }
             lines.push("点呼は中止しました。".to_owned());
-            "日常点検で NG がありました"
+            "日常点検で NG がありました".to_owned()
         }
         "tenko_overdue" => {
             lines.push(format!("乗務員: {name}"));
@@ -294,9 +319,14 @@ pub fn compose(event: &Event) -> Option<(String, String)> {
                 "開始していない"
             };
             lines.push(format!("点呼の状態: {state}"));
-            "点呼が予定の時刻を過ぎても完了していません"
+            "点呼が予定の時刻を過ぎても完了していません".to_owned()
         }
-        IT_TENKO_PENDING => {
+        IT_TENKO_PENDING | REMOTE_TENKO_PENDING => {
+            let (method, todo) = if event.event_type == IT_TENKO_PENDING {
+                ("IT点呼", "IT点呼 の画面で応答し、判定を保存してください。")
+            } else {
+                ("遠隔点呼", "遠隔点呼 の画面で判定を保存してください。")
+            };
             lines.push(format!("乗務員: {name}"));
             lines.push(format!("点呼の種類: {}", tenko_type(data)));
             lines.push(format!(
@@ -304,8 +334,41 @@ pub fn compose(event: &Event) -> Option<(String, String)> {
                 jst(text(data, "started_at").or_else(|| text(p, "timestamp")))
             ));
             lines.push(format!("拠点: {}", or_unknown(text(data, "location"))));
-            lines.push("IT点呼 の画面で応答し、判定を保存してください。".to_owned());
-            "IT点呼 の着信がありました (運行管理者の判定待ち)"
+            lines.push(todo.to_owned());
+            format!("{method} の着信がありました (運行管理者の判定待ち)")
+        }
+        TENKO_JUDGED => {
+            let method = text(data, "tenko_method").map(one_line);
+            let verdict = judgment_label(text(data, "judgment"));
+            lines.push(format!("乗務員: {name}"));
+            lines.push(format!("点呼の種類: {}", tenko_type(data)));
+            if let Some(m) = &method {
+                lines.push(format!("点呼の方法: {m}"));
+            }
+            lines.push(format!("判定: {verdict}"));
+            lines.push(format!(
+                "判定した運行管理者: {}",
+                or_unknown(text(data, "judged_by_name"))
+            ));
+            lines.push(format!(
+                "判定の時刻: {} (日本時間)",
+                jst(p.get("timestamp").and_then(Value::as_str))
+            ));
+            if let Some(how) = text(data, "judgment_method") {
+                let how = match how {
+                    "it" => "IT点呼".to_owned(),
+                    "in_person" => "対面".to_owned(),
+                    other => one_line(other),
+                };
+                lines.push(format!("確認の方法: {how}"));
+            }
+            if let Some(reason) = text(data, "reason") {
+                lines.push(format!("理由: {}", one_line(reason)));
+            }
+            if let Some(measure) = text(data, "alternative_measure") {
+                lines.push(format!("代替措置: {}", one_line(measure)));
+            }
+            format!("{} の判定: {verdict}", method.as_deref().unwrap_or("点呼"))
         }
         TENKO_ESCALATED => {
             lines.push(format!("乗務員: {name}"));
@@ -327,7 +390,7 @@ pub fn compose(event: &Event) -> Option<(String, String)> {
                     lines.push(format!("{label}: {v}{unit}{base}"));
                 }
             }
-            "遠隔点呼に切り替えました"
+            "遠隔点呼に切り替えました".to_owned()
         }
         _ => return None,
     };
@@ -685,8 +748,128 @@ mod tests {
     }
 
     #[test]
+    fn remote_tenko_pending_has_driver_start_and_location() {
+        let e = Event::new(
+            "remote_tenko_pending",
+            json!({
+                "timestamp": "2026-12-15T23:05:00Z",
+                "data": {
+                    "session_id": "00000000-0000-0000-0000-000000000000",
+                    "employee_id": "00000000-0000-0000-0000-000000000001",
+                    "employee_name": "遠隔 六郎",
+                    "tenko_type": "pre_operation",
+                    "started_at": "2026-12-15T23:00:00Z",
+                    "location": "第二営業所",
+                }
+            }),
+        );
+        let (subject, body) = compose(&e).unwrap();
+        assert_eq!(
+            subject,
+            "【点呼通知】遠隔点呼 の着信がありました (運行管理者の判定待ち)"
+        );
+        assert_eq!(
+            body,
+            "遠隔点呼 の着信がありました (運行管理者の判定待ち)。\n\n\
+             乗務員: 遠隔 六郎\n\
+             点呼の種類: 乗務前\n\
+             開始: 2026-12-16 08:00 (日本時間)\n\
+             拠点: 第二営業所\n\
+             遠隔点呼 の画面で判定を保存してください。\n\n\
+             このメールは自動点呼の記録から送っています。\n"
+        );
+    }
+
+    #[test]
+    fn judged_has_verdict_manager_and_optional_lines() {
+        // NG: 確認の方法・理由・代替措置まで
+        let e = Event::new(
+            "tenko_judged",
+            json!({
+                "timestamp": "2026-12-15T23:20:00Z",
+                "data": {
+                    "session_id": "00000000-0000-0000-0000-000000000000",
+                    "employee_id": "00000000-0000-0000-0000-000000000001",
+                    "employee_name": "判定 七郎",
+                    "tenko_type": "post_operation",
+                    "tenko_method": "IT点呼",
+                    "judgment": "ng",
+                    "judged_by_name": "運行 管理者",
+                    "judgment_method": "in_person",
+                    "reason": "体調\n不良",
+                    "alternative_measure": "交代の乗務員",
+                }
+            }),
+        );
+        let (subject, body) = compose(&e).unwrap();
+        assert_eq!(subject, "【点呼通知】IT点呼 の判定: 従事できない");
+        assert_eq!(
+            body,
+            "IT点呼 の判定: 従事できない。\n\n\
+             乗務員: 判定 七郎\n\
+             点呼の種類: 乗務後\n\
+             点呼の方法: IT点呼\n\
+             判定: 従事できない\n\
+             判定した運行管理者: 運行 管理者\n\
+             判定の時刻: 2026-12-16 08:20 (日本時間)\n\
+             確認の方法: 対面\n\
+             理由: 体調 不良\n\
+             代替措置: 交代の乗務員\n\n\
+             このメールは自動点呼の記録から送っています。\n"
+        );
+        // OK: 値の無い行は出さない。判定した人が空なら不明
+        let e = Event::new(
+            "tenko_judged",
+            json!({
+                "timestamp": "2026-12-15T23:20:00Z",
+                "data": {
+                    "employee_name": "判定 七郎",
+                    "tenko_type": "pre_operation",
+                    "tenko_method": "遠隔点呼",
+                    "judgment": "ok",
+                    "judged_by_name": " ",
+                    "judgment_method": null,
+                    "reason": null,
+                    "alternative_measure": null,
+                }
+            }),
+        );
+        let (subject, body) = compose(&e).unwrap();
+        assert_eq!(subject, "【点呼通知】遠隔点呼 の判定: 従事できる");
+        assert_eq!(
+            body,
+            "遠隔点呼 の判定: 従事できる。\n\n\
+             乗務員: 判定 七郎\n\
+             点呼の種類: 乗務前\n\
+             点呼の方法: 遠隔点呼\n\
+             判定: 従事できる\n\
+             判定した運行管理者: 不明\n\
+             判定の時刻: 2026-12-16 08:20 (日本時間)\n\n\
+             このメールは自動点呼の記録から送っています。\n"
+        );
+        // 方法・判定が無い・知らない確認の方法
+        let e = Event::new(
+            "tenko_judged",
+            json!({ "data": { "judgment_method": "it" } }),
+        );
+        let (subject, body) = compose(&e).unwrap();
+        assert_eq!(subject, "【点呼通知】点呼 の判定: 不明");
+        assert!(body.contains("確認の方法: IT点呼\n"));
+        assert!(!body.contains("点呼の方法"));
+        let e = Event::new(
+            "tenko_judged",
+            json!({ "data": { "judgment": "hold", "judgment_method": "phone" } }),
+        );
+        let (subject, body) = compose(&e).unwrap();
+        assert_eq!(subject, "【点呼通知】点呼 の判定: hold");
+        assert!(body.contains("確認の方法: phone\n"));
+    }
+
+    #[test]
     fn route_splits_notice_from_anomaly() {
-        assert_eq!(route(IT_TENKO_PENDING), ("点呼通知", "【点呼通知】"));
+        for t in [IT_TENKO_PENDING, REMOTE_TENKO_PENDING, TENKO_JUDGED] {
+            assert_eq!(route(t), ("点呼通知", "【点呼通知】"));
+        }
         for t in [
             TENKO_ESCALATED,
             "tenko_interrupted",

@@ -45,8 +45,8 @@ async fn set_start(id: Uuid, started_at: &str, location: Option<&str>) {
         .unwrap();
 }
 
-/// 判定待ち (IT点呼 で判定が空。status は問わない) を、テナントごとに 1 通にまとめて宛先ごとに送る。
-/// 判定済み・ほかの点呼方法・dev端末の行は載せない。判定待ちの無いテナントには送らない
+/// 判定待ち (判定が空で、IT点呼 (status は問わない) か 遠隔点呼 の judgment_pending) を、テナントごとに 1 通にまとめて
+/// 宛先ごとに送る。判定済み・途中の遠隔点呼・ほかの点呼方法・dev端末の行は載せない。判定待ちの無いテナントには送らない
 #[tokio::test]
 async fn pending_it_tenko_is_mailed_once_per_tenant() {
     let t = tenant().await;
@@ -62,7 +62,10 @@ async fn pending_it_tenko_is_mailed_once_per_tenant() {
     set_start(newer, "2026-11-17T00:30:00Z", Some("第一営業所")).await;
     let older = session(t, emp, "IT点呼", "cancelled", false, None).await;
     set_start(older, "2026-11-13T00:12:00Z", None).await;
-    // 載せないもの: 判定済み・通常点呼・dev端末の行
+    let remote = session(t, emp, "遠隔点呼", "judgment_pending", false, None).await;
+    set_start(remote, "2026-11-15T22:00:00Z", Some("第二営業所")).await;
+    // 載せないもの: 判定済み・通常点呼・途中の遠隔点呼・dev端末の行
+    session(t, emp, "遠隔点呼", "identity_verified", false, None).await;
     let judged = session(
         t,
         emp,
@@ -91,6 +94,7 @@ async fn pending_it_tenko_is_mailed_once_per_tenant() {
     )
     .await;
     session(done, demp, "IT点呼", "judgment_pending", true, None).await;
+    session(done, demp, "遠隔点呼", "identity_verified", false, None).await;
 
     let mut pg = rt_client().await;
     let listed = tenants(&mut pg).await.unwrap();
@@ -108,13 +112,14 @@ async fn pending_it_tenko_is_mailed_once_per_tenant() {
         assert_eq!(mails.len(), 1);
         assert_eq!(
             mails[0].subject,
-            "【点呼通知】IT点呼 の判定待ちが 2 件あります"
+            "【点呼通知】IT点呼・遠隔点呼 の判定待ちが 3 件あります"
         );
         assert_eq!(
             mails[0].body,
-            "IT点呼 の判定待ちが 2 件あります。運行管理者の判定を付けてください。\n\n\
-             1. 開始: 2026-11-13 09:12 (日本時間) / 拠点: 不明 / 種類: 乗務前 / 乗務員: 判定 待子 / 状態: 中止\n\
-             2. 開始: 2026-11-17 09:30 (日本時間) / 拠点: 第一営業所 / 種類: 乗務前 / 乗務員: 判定 待子 / 状態: 判定待ち\n\n\
+            "IT点呼・遠隔点呼 の判定待ちが 3 件あります。運行管理者の判定を付けてください。\n\n\
+             1. 開始: 2026-11-13 09:12 (日本時間) / 拠点: 不明 / 方法: IT点呼 / 種類: 乗務前 / 乗務員: 判定 待子 / 状態: 中止\n\
+             2. 開始: 2026-11-16 07:00 (日本時間) / 拠点: 第二営業所 / 方法: 遠隔点呼 / 種類: 乗務前 / 乗務員: 判定 待子 / 状態: 判定待ち\n\
+             3. 開始: 2026-11-17 09:30 (日本時間) / 拠点: 第一営業所 / 方法: IT点呼 / 種類: 乗務前 / 乗務員: 判定 待子 / 状態: 判定待ち\n\n\
              このメールは自動点呼の記録から送っています。\n"
         );
     }
@@ -243,12 +248,29 @@ async fn fired_it_tenko_pending_is_mailed_not_webhooked() {
     );
     let dev = call_with(&app, "POST", uri, Some(t), &[("X-Device-Dev", "1")], body).await;
     assert_eq!(dev.status, 202);
+    // 遠隔点呼 の着信と判定も「点呼通知」へメールだけ
+    for (event_type, data) in [
+        (
+            "remote_tenko_pending",
+            json!({ "employee_name": "遠隔 六郎", "tenko_type": "pre_operation" }),
+        ),
+        (
+            "tenko_judged",
+            json!({ "employee_name": "判定 七郎", "tenko_method": "遠隔点呼", "judgment": "ok" }),
+        ),
+    ] {
+        let body = Some(json!({
+            "event_type": event_type,
+            "payload": { "event": event_type, "timestamp": "2026-11-17T23:10:00Z", "tenant_id": t, "data": data }
+        }));
+        assert_eq!(call(&app, "POST", uri, Some(t), body).await.status, 202);
+    }
 
     let events = app.outbox.take();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 3);
     let mailer = Arc::new(FakeMailer::default());
     let got = notify_all(&app.pg, Some(&shared(&mailer)), &sink(&app.logs), &events).await;
-    assert_eq!(got, (1, 0));
+    assert_eq!(got, (3, 0));
     assert!(mailer.sent_to(&addr(t, "anomaly")).is_empty());
     let mails = mailer.sent_to(&a);
     assert_eq!(
@@ -260,6 +282,11 @@ async fn fired_it_tenko_pending_is_mailed_not_webhooked() {
         .body
         .contains("開始: 2026-11-18 08:00 (日本時間)\n"));
     assert!(mails[0].body.contains("拠点: 第一営業所\n"));
+    assert_eq!(
+        mails[1].subject,
+        "【点呼通知】遠隔点呼 の着信がありました (運行管理者の判定待ち)"
+    );
+    assert_eq!(mails[2].subject, "【点呼通知】遠隔点呼 の判定: 従事できる");
 
     // webhook は送らない: 切れた接続を渡しても設定を引きに行かない (ログが出ない)・HTTP も呼ばない
     let http = Arc::new(FakeHttp::default());

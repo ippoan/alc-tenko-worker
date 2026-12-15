@@ -14,6 +14,10 @@ const URI: &str = "/internal/webhooks/fire";
 async fn fire_queues_known_events() {
     let app = support::app().await;
     let t = tenant().await;
+    // 測定の口が送るメールだけの種類も受ける (遠隔点呼 の着信・IT点呼・遠隔点呼 の判定)
+    for kind in ["remote_tenko_pending", "tenko_judged"] {
+        assert!(tenko::fire::EVENT_TYPES.contains(&kind));
+    }
     for event_type in tenko::fire::EVENT_TYPES {
         let payload = json!({ "event": event_type, "tenant_id": t, "data": { "n": 1 } });
         let got = call(

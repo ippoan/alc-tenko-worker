@@ -1,18 +1,21 @@
-//! IT点呼 の判定待ちの毎朝のまとめ (Refs ippoan/alc-app-s3#352)。
+//! IT点呼・遠隔点呼 の判定待ちの毎朝のまとめ (Refs ippoan/alc-app-s3#352、遠隔点呼は Refs ippoan/alc-app#676)。
 //!
 //! IT点呼 は運行管理者が判定 (`manager_judgment`) を付けて完了する。判定の付かないまま何日も残ることがあったため、
-//! 毎朝 06:00 (日本時間。worker の Cron Trigger [`CRON`] = 21:00 UTC、本番だけ) に、判定待ちの IT点呼 を持つテナントの
+//! 毎朝 06:00 (日本時間。worker の Cron Trigger [`CRON`] = 21:00 UTC、本番だけ) に、判定待ちの IT点呼・遠隔点呼 を持つテナントの
 //! notify のグループ「点呼通知」([`crate::mail::NOTICE_GROUP`]) のメンバーへ 1 人 1 通、判定待ちの一覧を送る ([`crate::mail::send_to_group`])。
 //!
-//! - 判定待ち = 点呼方法が `IT点呼` で判定が空 (status は問わない)。管理画面の判定待ちの一覧
-//!   (`GET /tenko/sessions?tenko_method=IT点呼&judgment_pending=true`) と同じ定義で、件数が一致する
-//! - テナントは SECURITY DEFINER の関数 `list_it_tenko_pending_tenants()` (alc-migrations 217。同じ定義) で横断して引く
+//! - 判定待ち = 判定が空で、点呼方法が `IT点呼` (status は問わない。管理画面の判定待ちの一覧
+//!   `GET /tenko/sessions?tenko_method=IT点呼&judgment_pending=true` と同じ定義) か、`遠隔点呼` で status が `judgment_pending`
+//!   (遠隔点呼は判定待ちの段に入ったものだけ。途中のものは載せない)。一覧の各行に点呼の方法を出す
+//! - テナントは SECURITY DEFINER の関数 `list_it_tenko_pending_tenants()` (alc-migrations 217、264 で遠隔点呼を足して同じ定義)
+//!   で横断して引く
 //!   (nil のテナントの transaction)。中身はテナントの transaction で RLS 越しに読む
 //! - dev端末の行は載せない (dev の軸を立てない transaction は本番の行しか見えない。文にも `is_dev = FALSE` を書く)
 //! - 0 件のテナントには送らない (関数で引いた後に判定されたなど)
 //! - 送った印は付けない (1 日 1 回の Cron に任せる)。1 つのテナントで DB が失敗しても、ログを出して次のテナントへ進む
 //!
-//! IT点呼 の着信 (判定待ちができた瞬間) の 1 通は別の経路 ([`crate::mail::IT_TENKO_PENDING`]。測定の口が渡す)。
+//! IT点呼・遠隔点呼 の着信 (判定待ちができた瞬間) の 1 通は別の経路 ([`crate::mail::IT_TENKO_PENDING`]・
+//! [`crate::mail::REMOTE_TENKO_PENDING`]。測定の口が渡す)。
 
 use std::sync::Arc;
 
@@ -33,19 +36,24 @@ use crate::LogSink;
 pub const CRON: &str = "0 21 * * *";
 
 pub mod sql {
-    /// 判定待ちの IT点呼 を持つテナント (全テナントの横断。SECURITY DEFINER の関数、alc-migrations 217。条件は [`PENDING`] と同じ)
+    /// 判定待ちの IT点呼・遠隔点呼 を持つテナント (全テナントの横断。SECURITY DEFINER の関数、alc-migrations 217・264。
+    /// 条件は [`PENDING`] と同じ)
     pub const LIST_TENANTS: &str = "SELECT t FROM alc_api.list_it_tenko_pending_tenants() AS t";
 
-    /// テナントの判定待ちの IT点呼 (古い順)。$1 tenant_id → started_at, location, tenko_type, status, 社員の名前
+    /// テナントの判定待ちの IT点呼・遠隔点呼 (古い順)。$1 tenant_id →
+    /// started_at, location, tenko_type, status, 社員の名前, tenko_method
     pub const PENDING: &str = "SELECT s.started_at, s.location, s.tenko_type, s.status, \
-           (SELECT e.name FROM alc_api.employees e WHERE e.id = s.employee_id AND e.tenant_id = s.tenant_id) \
+           (SELECT e.name FROM alc_api.employees e WHERE e.id = s.employee_id AND e.tenant_id = s.tenant_id), \
+           s.tenko_method \
          FROM alc_api.tenko_sessions s \
-         WHERE s.tenant_id = $1 AND s.tenko_method = 'IT点呼' AND s.manager_judgment IS NULL \
+         WHERE s.tenant_id = $1 \
+           AND (s.tenko_method = 'IT点呼' OR (s.tenko_method = '遠隔点呼' AND s.status = 'judgment_pending')) \
+           AND s.manager_judgment IS NULL \
            AND s.is_dev = FALSE \
          ORDER BY s.started_at NULLS LAST, s.created_at, s.id";
 }
 
-/// 判定待ちの IT点呼 1 件
+/// 判定待ちの IT点呼・遠隔点呼 1 件
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pending {
     pub started_at: Option<DateTime<Utc>>,
@@ -53,11 +61,13 @@ pub struct Pending {
     pub tenko_type: String,
     pub status: String,
     pub employee_name: Option<String>,
+    /// 点呼の方法 (`IT点呼` か `遠隔点呼`)
+    pub tenko_method: String,
 }
 
 impl TxOutput for Pending {}
 
-/// 判定待ちの IT点呼 を持つテナント
+/// 判定待ちの IT点呼・遠隔点呼 を持つテナント
 pub async fn tenants(pg: &mut PgClient) -> Result<Vec<Uuid>, Error> {
     pg.tenant_tx(Uuid::nil(), |tx| {
         Box::pin(async move {
@@ -68,7 +78,7 @@ pub async fn tenants(pg: &mut PgClient) -> Result<Vec<Uuid>, Error> {
     .await
 }
 
-/// テナントの判定待ちの IT点呼 (古い順)
+/// テナントの判定待ちの IT点呼・遠隔点呼 (古い順)
 pub async fn pending(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<Pending>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
@@ -83,6 +93,7 @@ pub async fn pending(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<Pending>,
                     tenko_type: r.get(2),
                     status: r.get(3),
                     employee_name: r.get(4),
+                    tenko_method: r.get(5),
                 })
                 .collect())
         })
@@ -106,18 +117,19 @@ pub fn compose(list: &[Pending]) -> Option<(String, String)> {
     if list.is_empty() {
         return None;
     }
-    let title = format!("IT点呼 の判定待ちが {} 件あります", list.len());
+    let title = format!("IT点呼・遠隔点呼 の判定待ちが {} 件あります", list.len());
     let lines: Vec<String> = list
         .iter()
         .enumerate()
         .map(|(i, p)| {
             format!(
-                "{}. 開始: {} (日本時間) / 拠点: {} / 種類: {} / 乗務員: {} / 状態: {}",
+                "{}. 開始: {} (日本時間) / 拠点: {} / 方法: {} / 種類: {} / 乗務員: {} / 状態: {}",
                 i + 1,
                 p.started_at
                     .as_ref()
                     .map_or_else(|| UNKNOWN.to_owned(), jst_time),
                 or_unknown(p.location.as_deref()),
+                or_unknown(Some(&p.tenko_method)),
                 tenko_type_label(Some(&p.tenko_type)),
                 or_unknown(p.employee_name.as_deref()),
                 status_label(&p.status),
@@ -197,6 +209,7 @@ mod tests {
                 tenko_type: "pre_operation".into(),
                 status: "judgment_pending".into(),
                 employee_name: Some("判定 待子".into()),
+                tenko_method: "IT点呼".into(),
             },
             Pending {
                 started_at: None,
@@ -204,15 +217,19 @@ mod tests {
                 tenko_type: "normal".into(),
                 status: "cancelled".into(),
                 employee_name: None,
+                tenko_method: "遠隔点呼".into(),
             },
         ];
         let (subject, body) = compose(&list).unwrap();
-        assert_eq!(subject, "【点呼通知】IT点呼 の判定待ちが 2 件あります");
+        assert_eq!(
+            subject,
+            "【点呼通知】IT点呼・遠隔点呼 の判定待ちが 2 件あります"
+        );
         assert_eq!(
             body,
-            "IT点呼 の判定待ちが 2 件あります。運行管理者の判定を付けてください。\n\n\
-             1. 開始: 2026-11-13 09:12 (日本時間) / 拠点: 第一 営業所 / 種類: 乗務前 / 乗務員: 判定 待子 / 状態: 判定待ち\n\
-             2. 開始: 不明 (日本時間) / 拠点: 不明 / 種類: 通常 / 乗務員: 不明 / 状態: 中止\n\n\
+            "IT点呼・遠隔点呼 の判定待ちが 2 件あります。運行管理者の判定を付けてください。\n\n\
+             1. 開始: 2026-11-13 09:12 (日本時間) / 拠点: 第一 営業所 / 方法: IT点呼 / 種類: 乗務前 / 乗務員: 判定 待子 / 状態: 判定待ち\n\
+             2. 開始: 不明 (日本時間) / 拠点: 不明 / 方法: 遠隔点呼 / 種類: 通常 / 乗務員: 不明 / 状態: 中止\n\n\
              このメールは自動点呼の記録から送っています。\n"
         );
     }
