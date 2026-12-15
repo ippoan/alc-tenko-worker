@@ -24,6 +24,7 @@ use tokio_postgres::Error;
 use uuid::Uuid;
 
 use crate::models::{failure, paging, with_bom, Arg, EquipmentFailure, FAILURE_COLUMNS};
+use crate::records::time;
 use crate::{set_device_dev, AppState};
 
 /// 記録できる故障の種類 (rust と同じ)
@@ -307,7 +308,7 @@ pub const CSV_HEADER: [&str; 9] = [
     "session_id",
 ];
 
-/// 機器故障の CSV (見出し + 行、BOM 付き)。csv の writer はメモリの Vec に書くので失敗しない
+/// 機器故障の CSV (見出し + 行、BOM 付き)。時刻は点呼記録の CSV と同じ日本時間 (+09:00) の RFC 3339。csv の writer はメモリの Vec に書くので失敗しない
 pub fn render_csv(failures: &[EquipmentFailure]) -> Vec<u8> {
     let mut wtr = csv::Writer::from_writer(vec![]);
     wtr.write_record(CSV_HEADER).expect("csv to memory");
@@ -317,9 +318,9 @@ pub fn render_csv(failures: &[EquipmentFailure]) -> Vec<u8> {
             f.failure_type.clone(),
             f.description.clone(),
             f.affected_device.clone().unwrap_or_default(),
-            f.detected_at.to_rfc3339(),
+            time(Some(f.detected_at)),
             f.detected_by.clone().unwrap_or_default(),
-            f.resolved_at.map_or(String::new(), |t| t.to_rfc3339()),
+            time(f.resolved_at),
             f.resolution_notes.clone().unwrap_or_default(),
             f.session_id.map_or(String::new(), |s| s.to_string()),
         ])

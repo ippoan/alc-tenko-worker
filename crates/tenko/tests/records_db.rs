@@ -238,7 +238,7 @@ async fn csv_reads_judgment_and_rewrites_method() {
     assert_eq!(&got.body[..3], &[0xEF, 0xBB, 0xBF]);
     let text = String::from_utf8(got.body[3..].to_vec()).unwrap();
     let mut rdr = csv::Reader::from_reader(text.as_bytes());
-    assert_eq!(rdr.headers().unwrap().len(), 57);
+    assert_eq!(rdr.headers().unwrap().len(), 58);
     assert_eq!(
         rdr.headers()
             .unwrap()
@@ -261,7 +261,8 @@ async fn csv_reads_judgment_and_rewrites_method() {
             "bp_source",
             "identity_has_face_photo",
             "identity_has_clip",
-            "blow_has_video"
+            "blow_has_video",
+            "parent_record_id"
         ]
     );
     let h = rdr.headers().unwrap().clone();
@@ -810,6 +811,60 @@ async fn csv_media_flags() {
     assert!(v["records"][0].get("identity_has_face_photo").is_none());
 }
 
+/// 親の点呼の記録 ID (最後の列): 中断を再開した子の点呼 (セッションの `parent_session_id`) の行に、親のセッションの
+/// 最新の記録の ID。親の無い点呼・記録の無い親は空欄。一覧の JSON には出さない
+#[tokio::test]
+async fn csv_parent_record_id() {
+    let app = app().await;
+    let t = tenant().await;
+    let e = employee(t, "再開 次郎").await;
+    let adm = admin().await;
+    let parent = session(t, e, "自動点呼", "interrupted", false, None).await;
+    record(t, parent, e, "2026-12-01T09:00:00Z", false, &[]).await;
+    let parent_latest = record(t, parent, e, "2026-12-01T09:05:00Z", false, &[]).await;
+    let child = session(t, e, "自動点呼", "completed", false, None).await;
+    // 記録の無い親を持つ子
+    let empty_parent = session(t, e, "自動点呼", "interrupted", false, None).await;
+    let orphan = session(t, e, "自動点呼", "completed", false, None).await;
+    for (c, p) in [(child, parent), (orphan, empty_parent)] {
+        adm.execute(
+            "UPDATE alc_api.tenko_sessions SET parent_session_id = $2 WHERE id = $1",
+            &[&c, &p],
+        )
+        .await
+        .unwrap();
+    }
+    let child_record = record(t, child, e, "2026-12-01T10:00:00Z", false, &[]).await;
+    let orphan_record = record(t, orphan, e, "2026-12-02T10:00:00Z", false, &[]).await;
+
+    for q in ["", "?format=ja"] {
+        let (h, rows) = csv_body(&app, t, q).await;
+        assert_eq!(h.len(), 58, "{q}");
+        let got = rows
+            .iter()
+            .map(|r| (r[0].to_string(), r[57].to_string()))
+            .collect::<Vec<_>>();
+        assert!(
+            got.contains(&(child_record.to_string(), parent_latest.to_string())),
+            "{q} {got:?}"
+        );
+        assert!(
+            got.contains(&(orphan_record.to_string(), String::new())),
+            "{q}"
+        );
+        // 親の記録自身は親を持たない
+        assert!(
+            got.contains(&(parent_latest.to_string(), String::new())),
+            "{q}"
+        );
+        assert_eq!(got.len(), 4, "{q}");
+    }
+    let v = call(&app, "GET", "/api/tenko/records", Some(t), None)
+        .await
+        .json();
+    assert!(v["records"][0].get("parent_record_id").is_none());
+}
+
 /// `?format=ja`: 見出し・値を日本語に (時刻の形は既定と同じ日本時間の RFC 3339。BOM 付き)。ほかの値は既定の形式。
 /// 既定の形式の時刻も日本時間 (+09:00) で、UTC の形が残らない
 #[tokio::test]
@@ -865,7 +920,7 @@ async fn csv_format_ja() {
     .await;
 
     let (h, rows) = csv_body(&app, t, "?format=ja").await;
-    assert_eq!(h.len(), 57);
+    assert_eq!(h.len(), 58);
     assert_eq!(h[0], "記録ID");
     assert_eq!(
         h[3],
@@ -876,6 +931,7 @@ async fn csv_format_ja() {
         h[56],
         "吹きかけの録画 (業務前 要件20・23 のチ / 業務後 要件11・14 のチ)"
     );
+    assert_eq!(h[57], "親の点呼の記録ID");
     let (r3, r2, r1) = (&rows[0], &rows[1], &rows[2]);
     // 種別・状態 (中止 / 取消 / 完了)
     assert_eq!((&r1[2], &r1[4]), ("業務前", "中止"));
