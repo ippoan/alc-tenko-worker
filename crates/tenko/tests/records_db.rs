@@ -438,3 +438,222 @@ async fn csv_bp_source() {
         ]
     );
 }
+
+/// 端末つきの測定 1 件を足して id を返す
+async fn device_measurement(t: uuid::Uuid, e: uuid::Uuid, device: &str) -> uuid::Uuid {
+    admin()
+        .await
+        .query_one(
+            "INSERT INTO alc_api.measurements (tenant_id, employee_id, status, device_id) \
+             VALUES ($1, $2, 'completed', $3) RETURNING id",
+            &[&t, &e, &device],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// 端末を営業所に所属させる
+async fn office_device(t: uuid::Uuid, office: uuid::Uuid, device: &str) {
+    admin()
+        .await
+        .execute(
+            "INSERT INTO alc_api.tenko_office_devices (tenant_id, office_id, device_id) VALUES ($1, $2, $3)",
+            &[&t, &office, &device],
+        )
+        .await
+        .unwrap();
+}
+
+/// 区分・端末・営業所の絞り込み (画面の点呼の一覧と同じ。Refs ippoan/alc-app#676): 区分は記録の生の点呼方法、
+/// 端末・営業所は記録の測定の端末で見る。測定の無い記録は端末・営業所を選ぶと出ない。別テナントの営業所は効かない。
+/// 一覧と CSV の両方
+#[tokio::test]
+async fn list_and_csv_filter_by_method_device_office() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    let e = employee(t, "絞込 一郎").await;
+    let office_a = support::office(t, "営業所A", None).await;
+    let office_b = support::office(t, "営業所B", None).await;
+    let office_other = support::office(other, "他社の営業所", None).await;
+    office_device(t, office_a, "dev-a").await;
+    office_device(t, office_b, "dev-b").await;
+    // 別テナントの営業所に同じ名前の端末 (効かない)
+    office_device(other, office_other, "dev-a").await;
+    let ma = device_measurement(t, e, "dev-a").await;
+    let mb = device_measurement(t, e, "dev-b").await;
+
+    let add = |mid: Option<uuid::Uuid>, method: &'static str, at: &'static str| {
+        let data = match mid {
+            Some(m) => format!("'{{\"measurement_id\": \"{m}\"}}'"),
+            None => "'{}'".to_string(),
+        };
+        async move {
+            let s = session(t, e, method, "completed", false, None).await;
+            let m = format!("'{method}'");
+            record(
+                t,
+                s,
+                e,
+                at,
+                false,
+                &[("record_data", data.as_str()), ("tenko_method", m.as_str())],
+            )
+            .await
+        }
+    };
+    let ra = add(Some(ma), "自動点呼", "2026-12-01T09:00:00Z").await;
+    let rb = add(Some(mb), "IT点呼", "2026-12-02T09:00:00Z").await;
+    let rn = add(None, "自動点呼", "2026-12-03T09:00:00Z").await;
+
+    let ids = |q: String| {
+        let app = &app;
+        async move {
+            let v = call(app, "GET", &format!("/api/tenko/records{q}"), Some(t), None)
+                .await
+                .json();
+            assert_eq!(
+                v["total"],
+                json!(v["records"].as_array().unwrap().len()),
+                "{q}"
+            );
+            v["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].clone())
+                .collect::<Vec<_>>()
+        }
+    };
+    let csv_rows = |q: String| {
+        let app = &app;
+        async move {
+            let got = call(
+                app,
+                "GET",
+                &format!("/api/tenko/records/csv{q}"),
+                Some(t),
+                None,
+            )
+            .await;
+            assert_eq!(got.status, 200, "{q}");
+            String::from_utf8(got.body[3..].to_vec())
+                .unwrap()
+                .lines()
+                .count()
+                - 1
+        }
+    };
+
+    // 指定なしは今までどおり全件
+    assert_eq!(
+        ids(String::new()).await,
+        vec![json!(rn), json!(rb), json!(ra)]
+    );
+    assert_eq!(csv_rows(String::new()).await, 3);
+    // 区分
+    let q = "?tenko_method=自動点呼".to_string();
+    assert_eq!(ids(q.clone()).await, vec![json!(rn), json!(ra)]);
+    assert_eq!(csv_rows(q).await, 2);
+    assert_eq!(ids("?tenko_method=IT点呼".into()).await, vec![json!(rb)]);
+    // 端末 (測定の無い記録は出ない)
+    let q = "?device_id=dev-b".to_string();
+    assert_eq!(ids(q.clone()).await, vec![json!(rb)]);
+    assert_eq!(csv_rows(q).await, 1);
+    assert!(ids("?device_id=dev-x".into()).await.is_empty());
+    // 営業所
+    let q = format!("?office_id={office_a}");
+    assert_eq!(ids(q.clone()).await, vec![json!(ra)]);
+    assert_eq!(csv_rows(q).await, 1);
+    // 別テナントの営業所 (同じ名前の端末を持つ) は効かない
+    let q = format!("?office_id={office_other}");
+    assert!(ids(q.clone()).await.is_empty());
+    assert_eq!(csv_rows(q).await, 0);
+    // 組み合わせ
+    assert!(ids(format!("?office_id={office_a}&tenko_method=IT点呼"))
+        .await
+        .is_empty());
+    assert!(ids(format!("?office_id={office_a}&device_id=dev-b"))
+        .await
+        .is_empty());
+    // 不正な営業所は 400 (axum の Query)
+    assert_eq!(
+        call(&app, "GET", "/api/tenko/records?office_id=x", Some(t), None)
+            .await
+            .status,
+        400
+    );
+}
+
+/// 期間は点呼の開始 (セッションの started_at) で比べる (画面の点呼の一覧と同じ基準。Refs ippoan/alc-app#676)。
+/// セッションが引けない (別テナント)・開始が NULL の記録は記録の時刻で比べる。並び順は記録の時刻のまま。一覧と CSV の両方
+#[tokio::test]
+async fn period_filters_by_session_start() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    let e = employee(t, "期間 一郎").await;
+    let eo = employee(other, "他社 三郎").await;
+    let started = |s: uuid::Uuid, at: &'static str| async move {
+        admin()
+            .await
+            .execute(
+                &format!("UPDATE alc_api.tenko_sessions SET started_at = '{at}' WHERE id = $1"),
+                &[&s],
+            )
+            .await
+            .unwrap();
+    };
+    // 開始は期間内 (12-10)・記録は期間外 (12-11 の未明)
+    let s1 = session(t, e, "自動点呼", "completed", false, None).await;
+    started(s1, "2026-12-10T23:00:00Z").await;
+    let r_in = record(t, s1, e, "2026-12-11T01:00:00Z", false, &[]).await;
+    // 開始は期間外 (12-09)・記録は期間内
+    let s2 = session(t, e, "自動点呼", "completed", false, None).await;
+    started(s2, "2026-12-09T23:00:00Z").await;
+    record(t, s2, e, "2026-12-10T01:00:00Z", false, &[]).await;
+    // 開始が NULL のセッション → 記録の時刻 (期間内)
+    let s3 = session(t, e, "自動点呼", "completed", false, None).await;
+    let r_null = record(t, s3, e, "2026-12-10T12:00:00Z", false, &[]).await;
+    // 別テナントのセッションを指す記録 (開始は期間外) → 記録の時刻 (期間内)
+    let so = session(other, eo, "自動点呼", "completed", false, None).await;
+    started(so, "2026-12-01T00:00:00Z").await;
+    let r_foreign = record(t, so, e, "2026-12-10T13:00:00Z", false, &[]).await;
+
+    let q = "?date_from=2026-12-10T00:00:00Z&date_to=2026-12-10T23:59:59Z";
+    let v = call(
+        &app,
+        "GET",
+        &format!("/api/tenko/records{q}"),
+        Some(t),
+        None,
+    )
+    .await
+    .json();
+    let ids: Vec<_> = v["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].clone())
+        .collect();
+    // 並びは記録の時刻の新しい順
+    assert_eq!(ids, vec![json!(r_in), json!(r_foreign), json!(r_null)]);
+    assert_eq!(v["total"], json!(3));
+    let got = call(
+        &app,
+        "GET",
+        &format!("/api/tenko/records/csv{q}"),
+        Some(t),
+        None,
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    let text = String::from_utf8(got.body[3..].to_vec()).unwrap();
+    let mut rdr = csv::Reader::from_reader(text.as_bytes());
+    let csv_ids: Vec<String> = rdr.records().map(|r| r.unwrap()[0].to_string()).collect();
+    assert_eq!(
+        csv_ids,
+        vec![r_in.to_string(), r_foreign.to_string(), r_null.to_string()]
+    );
+}
