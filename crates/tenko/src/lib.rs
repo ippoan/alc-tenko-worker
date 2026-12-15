@@ -56,6 +56,7 @@ pub mod records;
 pub mod schedules;
 pub mod seat_managers;
 pub mod settings;
+pub mod stale;
 pub mod webhooks;
 
 use std::sync::Arc;

@@ -63,6 +63,10 @@ path = "crates/tenko/src/deliver.rs"
 [[files]]
 path = "crates/tenko/src/overdue.rs"
 
+# 止まった点呼の自動取消 (横断の引き・本番と dev の行の取消。tests/stale_db.rs が実 DB で通す。Refs ippoan/alc-app#676)
+[[files]]
+path = "crates/tenko/src/stale.rs"
+
 # ほかの worker から webhook を預かる口 (`/internal/webhooks/fire`。tests/fire_db.rs)
 [[files]]
 path = "crates/tenko/src/fire.rs"

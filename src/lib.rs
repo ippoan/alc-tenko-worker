@@ -1,7 +1,8 @@
 //! 点呼 (tenko) の Worker `alc-tenko` (Refs ippoan/rust-alc-api#680)。crates/tenko の口
 //! (`router`、axum) を workers-rs (`http` / `axum` feature) に載せる。型は ippoan/alc-people-worker と同じ。
 //! DB への経路 (staging = Workers VPC の先の PgBouncer、本番 = Hyperdrive) は [`db::connect`] の 1 か所で出し分ける。
-//! 定時実行 (`scheduled`、Cron Trigger は本番だけ) は予定超過の確認 (crates/tenko の `overdue`、W7c)。
+//! 定時実行 (`scheduled`、Cron Trigger は本番だけ) は予定超過の確認 (crates/tenko の `overdue`、W7c) と止まった点呼の自動取消
+//! (`stale`)・IT点呼 の判定待ちの毎朝のまとめ (`it_pending`)。点呼のメールは種類で「点呼の異常」と「点呼通知」のグループへ (`mail`)。
 //!
 //! **この Worker は呼び手を認証しない。** 本番・staging とも workers.dev を開けず (`workers_dev` / `preview_urls` = false、
 //! `routes` を持たない)、入口は auth-worker からの Service Binding だけ (wrangler.toml と scripts/check-exposure.sh が保証する)。
@@ -24,7 +25,7 @@ use futures_util::future::join;
 use futures_util::lock::Mutex;
 use tenko::deliver::{deliver_all, Outbox, Sender};
 use tenko::mail::{notify_all, SharedMailer};
-use tenko::{it_pending, overdue};
+use tenko::{it_pending, overdue, stale};
 use tenko::{router, AppState, LogSink};
 use tower_service::Service;
 use worker::{
@@ -134,8 +135,9 @@ async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> Result<Response<Body
 }
 
 /// 定時実行 (wrangler.toml の `[triggers]`、本番だけ)。cron の式で分ける:
-/// - `it_pending::CRON` (毎朝 06:00 日本時間) — IT点呼 の判定待ちのまとめを notify のグループ「点呼の異常」へ (crates/tenko の `it_pending::run`)
-/// - それ以外 (毎時 0 分) — 予定超過の確認 (crates/tenko の `overdue::run`。webhook と、同じグループへのメール)
+/// - `it_pending::CRON` (毎朝 06:00 日本時間) — IT点呼 の判定待ちのまとめを notify のグループ「点呼通知」へ (crates/tenko の `it_pending::run`)
+/// - それ以外 (毎時 0 分) — 予定超過の確認 (crates/tenko の `overdue::run`。webhook と、グループ「点呼の異常」へのメール)、
+///   その**後に**止まった点呼の自動取消 (crates/tenko の `stale::run`。取消が予定超過の通知を握りつぶさないよう、この順)
 ///
 /// 送り終えるまで待つ (rust は Cloud Run の中の 60 秒のループだった)
 #[event(scheduled)]
@@ -158,12 +160,8 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         sleeper: Arc::new(webhook::WorkerSleeper),
     };
     let now = worker::Date::now().as_millis() as i64;
-    overdue::run(
-        Arc::new(Mutex::new(pg)),
-        sender,
-        anomaly_mailer(&env),
-        log_sink(),
-        now,
-    )
-    .await;
+    let pg = Arc::new(Mutex::new(pg));
+    overdue::run(pg.clone(), sender, anomaly_mailer(&env), log_sink(), now).await;
+    let cancelled = stale::run(pg, log_sink()).await;
+    console_log!("tenko: stale cancelled {cancelled}");
 }

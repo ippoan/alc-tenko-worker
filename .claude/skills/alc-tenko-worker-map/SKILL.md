@@ -15,7 +15,7 @@ description: alc-tenko-worker (点呼 tenko の Cloudflare Worker `alc-tenko` �
 
 | 場所 | 中身 |
 |---|---|
-| `src/lib.rs` | worker (wasm 専用)。`tenko::router()` を workers-rs に載せ、応答の後に `ctx.wait_until` で webhook (`deliver_all`) とメール (`notify_all`) を送る。`scheduled` (Cron、本番だけ) から `overdue::run` |
+| `src/lib.rs` | worker (wasm 専用)。`tenko::router()` を workers-rs に載せ、応答の後に `ctx.wait_until` で webhook (`deliver_all`) とメール (`notify_all`) を送る。`scheduled` (Cron、本番だけ) から `overdue::run` → `stale::run` (毎時) / `it_pending::run` (毎朝) |
 | `src/db.rs` | DB への経路の 1 か所: staging = Workers VPC `TENKO_DB_VPC` の先の PgBouncer / 本番 = Hyperdrive `TENKO_HYPERDRIVE` / local = 文字列 `DATABASE_URL`。`src/tcp.rs` は VPC の `connect()` の extern |
 | `src/webhook.rs`・`src/mail.rs`・`src/r2.rs` | 外向きの部品 (wasm 専用、CI のテストと coverage の外): webhook の HTTP (リダイレクトを追わず 7 秒) / `send_email` の binding `ANOMALY_EMAIL` / R2 の binding `TENKO_FILINGS_R2` の `FileStore` 実装 |
 | `crates/tenko/src/lib.rs` | `router()`: `/api` の下は tenant の口を `merge` で束ね `require_tenant_header` と `with_device_dev_slot` を掛け、`call::public_router()` だけヘッダー無し。`/internal` の下は `fire` だけ。`AppState`・`set_device_dev`・`db_fail` (固定の語のログ) |
@@ -31,7 +31,7 @@ description: alc-tenko-worker (点呼 tenko の Cloudflare Worker `alc-tenko` �
 | `baselines.rs` | `/tenko/health-baselines`・`/{employee_id}` | 健康の基準値 |
 | `failures.rs` | `/tenko/equipment-failures`・`/csv`・`/{id}`・`/{id}/history` | 機器故障 (CSV の時刻は日本時間) |
 | `webhooks.rs` | `/tenko/webhooks`・`/{id}`・`/{id}/deliveries` | webhook の設定と配信の記録 (送信はしない) |
-| `dashboard.rs` | `GET /tenko/dashboard` | 件数と予定超過 (`overdue::sql::IS_OVERDUE` を共有) |
+| `dashboard.rs` | `GET /tenko/dashboard` | 件数 (中断中は「中断で終了」していないもの・`interrupt_closed_today`) と予定超過 (`overdue::sql::IS_OVERDUE` を共有) |
 | `daily_health.rs` | `GET /tenko/daily-health-status` | 日々の健康状態 |
 | `driver_info.rs` | `GET /tenko/driver-info/{employee_id}` | 乗務員情報 8 項目 (項目ごとに別の tx、失敗は空配列) |
 | `filing.rs` | `GET`・`PUT /tenko/filing-settings?company_id=` | 届出に差し込む値 (事業者ごと、admin だけ、表 `tenko_company_filing_settings`)。営業所は `office_id` で `tenko_offices` を参照 (名称・住所は保存時に写し、応答で今の値に引き直す)。`partners` は書かず、他の事業者の営業所から導く (`refresh`) |
@@ -42,7 +42,8 @@ description: alc-tenko-worker (点呼 tenko の Cloudflare Worker `alc-tenko` �
 | `consignments.rs` | `/tenko/consignments`・`/{id}` | 受委託 (委託 → 受託の営業所の組、admin だけ) |
 | `call.rs` | `/tenko-call/numbers`・`/{id}`・`/drivers` / 公開: `/tenko-call/register`・`/tenko-call/tenko` | 点呼の電話。公開の 2 口はテナントのヘッダーを見ない |
 | `fire.rs` | `POST /internal/webhooks/fire` (`/api` の外) | 測定の口 (alc-measurements-worker) から webhook を預かり `outbox` に積む |
-| `deliver.rs`・`overdue.rs`・`mail.rs` | (口なし) | webhook の送信 (署名・再送・記録) / 予定超過の確認 (`CLAIM` で印を先に付けた予定だけ送る) / 点呼の異常のメール |
+| `deliver.rs`・`overdue.rs`・`mail.rs` | (口なし) | webhook の送信 (署名・再送・記録) / 予定超過の確認 (`CLAIM` で印を先に付けた予定だけ送る) / 点呼のメール (`route` で「点呼の異常」と「点呼通知」に分ける) |
+| `it_pending.rs`・`stale.rs` | (口なし) | IT点呼・遠隔点呼 の判定待ちの毎朝のまとめ (「点呼通知」へ) / 止まった点呼の自動取消 (最後の動きから 60 分、本番と dev の行) |
 | `models.rs` | (口なし) | 行の型・列・頁 |
 
 ## テストと gate
