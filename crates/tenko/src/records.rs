@@ -1,6 +1,8 @@
 //! 点呼の記録 (rust の `alc_tenko::tenko_records`・repo/tenko_records.rs の写し)。
 //!
-//! - `GET /tenko/records` (`?employee_id=&tenko_type=&status=&date_from=&date_to=&page=&per_page=`) — 一覧 (記録の新しい順)
+//! - `GET /tenko/records` (`?employee_id=&tenko_type=&status=&tenko_method=&device_id=&office_id=&date_from=&date_to=&page=&per_page=`)
+//!   — 一覧 (記録の新しい順)。端末・営業所は記録の測定 (`record_data` の `measurement_id`) の端末で絞る (Refs ippoan/alc-app#676)
+//!   期間 (`date_from`・`date_to`) は点呼の開始 (セッションの `started_at`。NULL なら記録の時刻) で比べる
 //! - `GET /tenko/records/csv` — 同じ絞り込みの全件の CSV (BOM 付き)。判定 (運行管理者の OK/NG・理由・判定した人の名前・
 //!   代替措置) は記録に紐づく判定の表 (alc-migrations 220。追記だけ) の最新の行から、無ければ点呼のセッションから引き、
 //!   対面で確定した IT点呼 は点呼方法を「対面点呼」に読み替える
@@ -38,6 +40,12 @@ pub struct RecordFilter {
     pub employee_id: Option<Uuid>,
     pub tenko_type: Option<String>,
     pub status: Option<String>,
+    /// 点呼方法 (記録の生の値で比べる。CSV の「対面点呼」の読み替えはしない)
+    pub tenko_method: Option<String>,
+    /// 記録の測定の端末
+    pub device_id: Option<String>,
+    /// その営業所に所属する端末 (`tenko_office_devices`) の測定の記録
+    pub office_id: Option<Uuid>,
     pub date_from: Option<DateTime<Utc>>,
     pub date_to: Option<DateTime<Utc>>,
     pub page: Option<i64>,
@@ -56,23 +64,45 @@ pub struct RecordsResponse {
 pub mod sql {
     use super::*;
 
-    /// 絞り込み ($1 tenant_id / $2 employee_id / $3 tenko_type / $4 status / $5 date_from / $6 date_to。NULL は絞らない)
-    pub const WHERE: &str = "r.tenant_id = $1 \
+    /// 期間の絞り込みで比べる時刻: 記録に結ばれた点呼のセッションの開始 (`started_at`。画面の点呼の一覧と同じ基準)。
+    /// 開始が NULL のセッションの記録は記録の時刻 (`recorded_at`) に倒す (記録とセッションは (tenant_id, session_id) の FK で
+    /// 結ばれているので、セッションが引けない記録は無い)。並び順は記録の時刻のまま
+    pub const PERIOD_AT: &str = "COALESCE((SELECT s2.started_at FROM alc_api.tenko_sessions s2 \
+         WHERE s2.id = r.session_id AND s2.tenant_id = r.tenant_id), r.recorded_at)";
+
+    /// 絞り込み ($1 tenant_id / $2 employee_id / $3 tenko_type / $4 status / $5 date_from / $6 date_to ([`PERIOD_AT`]) /
+    /// $7 tenko_method / $8 device_id / $9 office_id。NULL は絞らない)。端末・営業所は記録の測定 ([`MEASUREMENT_ID`]、
+    /// 同じテナント) の端末で見る (点呼の一覧 (alc-measurements-worker) と同じ考え方)。測定の無い記録は端末・営業所を
+    /// 選ぶと出ない。営業所は 1 台が複数の営業所に所属できるので IN で見る
+    pub const WHERE: &str = concatcp!(
+        "r.tenant_id = $1 \
          AND ($2::uuid IS NULL OR r.employee_id = $2) \
          AND ($3::text IS NULL OR r.tenko_type = $3) \
          AND ($4::text IS NULL OR r.status = $4) \
-         AND ($5::timestamptz IS NULL OR r.recorded_at >= $5) \
-         AND ($6::timestamptz IS NULL OR r.recorded_at <= $6)";
+         AND ($5::timestamptz IS NULL OR ",
+        PERIOD_AT,
+        " >= $5) \
+         AND ($6::timestamptz IS NULL OR ",
+        PERIOD_AT,
+        " <= $6) \
+         AND ($7::text IS NULL OR r.tenko_method = $7) \
+         AND (($8::text IS NULL AND $9::uuid IS NULL) OR EXISTS (SELECT 1 FROM alc_api.measurements mm \
+             WHERE mm.tenant_id = r.tenant_id AND mm.id = ",
+        MEASUREMENT_ID,
+        " AND ($8::text IS NULL OR mm.device_id = $8) \
+             AND ($9::uuid IS NULL OR mm.device_id IN (SELECT d.device_id FROM alc_api.tenko_office_devices d \
+                 WHERE d.tenant_id = r.tenant_id AND d.office_id = $9))))"
+    );
 
     pub const COUNT: &str = concatcp!("SELECT COUNT(*) FROM alc_api.tenko_records r WHERE ", WHERE);
 
-    /// 一覧 ($7 件数 / $8 飛ばす件数)
+    /// 一覧 ($10 件数 / $11 飛ばす件数)
     pub const LIST: &str = concatcp!(
         "SELECT ",
         RECORD_COLUMNS,
         " FROM alc_api.tenko_records r WHERE ",
         WHERE,
-        " ORDER BY r.recorded_at DESC LIMIT $7 OFFSET $8"
+        " ORDER BY r.recorded_at DESC LIMIT $10 OFFSET $11"
     );
 
     /// 記録時のセッションの JSON (`record_data`) の `measurement_id` (UUID の形のときだけ。ほかは NULL で、測定を引かない)。
@@ -112,7 +142,7 @@ pub mod sql {
     );
 }
 
-fn filter_args<'a>(tenant_id: &'a Uuid, f: &'a RecordFilter) -> [Arg<'a>; 6] {
+fn filter_args<'a>(tenant_id: &'a Uuid, f: &'a RecordFilter) -> [Arg<'a>; 9] {
     [
         (tenant_id, Type::UUID),
         (&f.employee_id, Type::UUID),
@@ -120,6 +150,9 @@ fn filter_args<'a>(tenant_id: &'a Uuid, f: &'a RecordFilter) -> [Arg<'a>; 6] {
         (&f.status, Type::TEXT),
         (&f.date_from, Type::TIMESTAMPTZ),
         (&f.date_to, Type::TIMESTAMPTZ),
+        (&f.tenko_method, Type::TEXT),
+        (&f.device_id, Type::TEXT),
+        (&f.office_id, Type::UUID),
     ]
 }
 
