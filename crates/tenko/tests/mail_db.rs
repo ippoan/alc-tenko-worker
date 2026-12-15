@@ -14,7 +14,7 @@ use support::{
     FakeMailer, READ_ONLY_ROLE,
 };
 use tenko::deliver::{deliver_all, Event, HttpResult, Sender, Sleeper, WebhookHttp};
-use tenko::mail::{notify, notify_all, recipients, Recipients, SharedMailer, GROUP};
+use tenko::mail::{notify, notify_all, recipients, Recipients, SharedMailer, GROUP, NOTICE_GROUP};
 use uuid::Uuid;
 
 type Logs = Arc<StdMutex<Vec<String>>>;
@@ -40,7 +40,7 @@ async fn recipients_follow_the_group() {
     let t = tenant().await;
     let mut pg = rt_client().await;
     assert_eq!(
-        recipients(&mut pg, t).await.unwrap(),
+        recipients(&mut pg, t, GROUP).await.unwrap(),
         Recipients {
             group_exists: false,
             emails: vec![]
@@ -48,7 +48,7 @@ async fn recipients_follow_the_group() {
     );
     let g = notify_group(t, GROUP).await;
     assert_eq!(
-        recipients(&mut pg, t).await.unwrap(),
+        recipients(&mut pg, t, GROUP).await.unwrap(),
         Recipients {
             group_exists: true,
             emails: vec![]
@@ -68,10 +68,18 @@ async fn recipients_follow_the_group() {
     notify_member(other, og, Some(&addr(other, "x")), true).await;
 
     assert_eq!(
-        recipients(&mut pg, t).await.unwrap(),
+        recipients(&mut pg, t, GROUP).await.unwrap(),
         Recipients {
             group_exists: true,
             emails: vec![a, b]
+        }
+    );
+    // 「点呼通知」は別のグループ (作っていなければ無い)
+    assert_eq!(
+        recipients(&mut pg, t, NOTICE_GROUP).await.unwrap(),
+        Recipients {
+            group_exists: false,
+            emails: vec![]
         }
     );
 }

@@ -15,7 +15,9 @@
 //!   「安全な運転ができないおそれ → 直ちに運行管理者へ通知」) — 測定の口が切り替えたときに [`crate::fire`] へ渡す。
 //!   **メールだけ** ([`MAIL_ONLY`]。webhook の種類には無い)
 //!
-//! 毎朝の判定待ちのまとめ ([`crate::it_pending`]) も、同じグループへ [`send_to_group`] で送る。
+//! 宛先のグループは種類で分ける ([`route`]): IT点呼 の着信 (`it_tenko_pending`) は知らせなので **「点呼通知」**
+//! ([`NOTICE_GROUP`]、件名は「【点呼通知】」)、ほかの 4 つは「点呼の異常」。毎朝の判定待ちのまとめ
+//! ([`crate::it_pending`]) も「点呼通知」へ [`send_to_group`] で送る。どちらのグループもテナントに無ければ送らない。
 //!
 //! 送るのは [`Mailer`] (worker では Cloudflare の `send_email` の binding、テストでは偽物)。無ければ (`None`) 送らない。
 //! 失敗はログ 1 行だけで、リトライしない。**ログは固定の語だけ** (メールアドレス・tenant_id・氏名を出さない)。
@@ -40,6 +42,13 @@ pub const GROUP: &str = "点呼の異常";
 /// 件名の接頭辞
 pub const SUBJECT_PREFIX: &str = "【点呼の異常】";
 
+/// 知らせ (異常ではないもの = IT点呼 の着信と判定待ちのまとめ) の宛先のグループの名前。テナントごとに notify の画面で作る
+/// (空で始まる。宛先を入れるまで誰にも届かない)
+pub const NOTICE_GROUP: &str = "点呼通知";
+
+/// 知らせの件名の接頭辞
+pub const NOTICE_SUBJECT_PREFIX: &str = "【点呼通知】";
+
 /// 値が引けないときの表示
 pub const UNKNOWN: &str = "不明";
 
@@ -59,6 +68,15 @@ pub const ESCALATED_VALUES: [(&str, &str, &str, &str); 3] = [
     ("最低血圧", "diastolic", "baseline_diastolic", " mmHg"),
     ("体温", "temperature", "baseline_temperature", " ℃"),
 ];
+
+/// 種類ごとの (宛先のグループ, 件名の接頭辞)。[`IT_TENKO_PENDING`] だけ「点呼通知」、ほかは「点呼の異常」
+pub fn route(kind: &str) -> (&'static str, &'static str) {
+    if kind == IT_TENKO_PENDING {
+        (NOTICE_GROUP, NOTICE_SUBJECT_PREFIX)
+    } else {
+        (GROUP, SUBJECT_PREFIX)
+    }
+}
 
 /// 送信の段の失敗。持つのは段の名前だけ (宛先・本文・ランタイムのエラー文を持たない)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,14 +119,18 @@ pub struct Recipients {
 
 impl TxOutput for Recipients {}
 
-/// グループ「点呼の異常」の使える宛先を、短い tenant_tx 1 回で引く (dev の軸は持たない表)
-pub async fn recipients(pg: &mut PgClient, tenant_id: Uuid) -> Result<Recipients, Error> {
+/// グループ (`group`。[`GROUP`] か [`NOTICE_GROUP`]) の使える宛先を、短い tenant_tx 1 回で引く (dev の軸は持たない表)
+pub async fn recipients(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    group: &'static str,
+) -> Result<Recipients, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let rows = tx
                 .query_typed(
                     sql::RECIPIENTS,
-                    &[(&GROUP, Type::TEXT), (&tenant_id, Type::UUID)],
+                    &[(&group, Type::TEXT), (&tenant_id, Type::UUID)],
                 )
                 .await?;
             let mut emails: Vec<String> = rows
@@ -313,11 +335,12 @@ pub fn compose(event: &Event) -> Option<(String, String)> {
         lines.push(format!("運行管理者: {}", one_line(manager)));
     }
     let body = format!("{title}。\n\n{}\n{FOOTER}", lines.join("\n"));
-    Some((format!("{SUBJECT_PREFIX}{title}"), body))
+    let (_, prefix) = route(event.event_type);
+    Some((format!("{prefix}{title}"), body))
 }
 
-/// テナントの控えのうち [`compose`] が組めるものを、グループ「点呼の異常」の宛先へ 1 人 1 通ずつ送る。
-/// 組めるものが無ければ DB に触らない。宛先は 1 回だけ引く (pg の lock は引く間だけ持つ)。
+/// テナントの控えのうち [`compose`] が組めるものを、種類ごとのグループ ([`route`]) の宛先へ 1 人 1 通ずつ送る。
+/// 組めるものが無ければ DB に触らない。宛先はグループごとに 1 回だけ引く (pg の lock は引く間だけ持つ)。
 /// 送らない理由・失敗はログ 1 行 (固定の語。グループが無いときだけ別の語 = 設定漏れの見分け)。返すのは (送れた数, 失敗した数)
 pub async fn notify(
     pg: &Arc<Mutex<PgClient>>,
@@ -326,11 +349,21 @@ pub async fn notify(
     tenant_id: Uuid,
     events: &[Event],
 ) -> (usize, usize) {
-    let mails: Vec<(String, String)> = events.iter().filter_map(compose).collect();
-    send_to_group(pg, mailer, log, tenant_id, &mails).await
+    let (mut sent, mut failed) = (0, 0);
+    for group in [GROUP, NOTICE_GROUP] {
+        let mails: Vec<(String, String)> = events
+            .iter()
+            .filter(|e| route(e.event_type).0 == group)
+            .filter_map(compose)
+            .collect();
+        let (s, f) = send_to_group(pg, mailer, log, tenant_id, group, &mails).await;
+        sent += s;
+        failed += f;
+    }
+    (sent, failed)
 }
 
-/// 組んだ (件名, 本文) を、テナントのグループ「点呼の異常」の宛先へ 1 人 1 通ずつ送る。無ければ DB に触らない。
+/// 組んだ (件名, 本文) を、テナントのグループ `group` の宛先へ 1 人 1 通ずつ送る。無ければ DB に触らない。
 /// 宛先は 1 回だけ引く (pg の lock は引く間だけ持つ)。送らない理由・失敗はログ 1 行 (固定の語。グループが無いときだけ
 /// 別の語 = 設定漏れの見分け)。返すのは (送れた数, 失敗した数)
 pub async fn send_to_group(
@@ -338,6 +371,7 @@ pub async fn send_to_group(
     mailer: Option<&SharedMailer>,
     log: &LogSink,
     tenant_id: Uuid,
+    group: &'static str,
     mails: &[(String, String)],
 ) -> (usize, usize) {
     if mails.is_empty() {
@@ -349,7 +383,7 @@ pub async fn send_to_group(
     };
     let found = {
         let mut c = pg.lock().await;
-        recipients(&mut c, tenant_id).await
+        recipients(&mut c, tenant_id, group).await
     };
     let to = match found {
         Ok(r) if !r.group_exists => {
@@ -563,7 +597,7 @@ mod tests {
         let (subject, body) = compose(&e).unwrap();
         assert_eq!(
             subject,
-            "【点呼の異常】IT点呼 の着信がありました (運行管理者の判定待ち)"
+            "【点呼通知】IT点呼 の着信がありました (運行管理者の判定待ち)"
         );
         assert_eq!(
             body,
@@ -648,6 +682,19 @@ mod tests {
              体温: 38.1 ℃\n\n\
              このメールは自動点呼の記録から送っています。\n"
         );
+    }
+
+    #[test]
+    fn route_splits_notice_from_anomaly() {
+        assert_eq!(route(IT_TENKO_PENDING), ("点呼通知", "【点呼通知】"));
+        for t in [
+            TENKO_ESCALATED,
+            "tenko_interrupted",
+            "inspection_ng",
+            "tenko_overdue",
+        ] {
+            assert_eq!(route(t), ("点呼の異常", "【点呼の異常】"));
+        }
     }
 
     #[test]

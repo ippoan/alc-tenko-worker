@@ -1,7 +1,7 @@
 //! 点呼のダッシュボード (rust の `alc_tenko::tenko_sessions` の `dashboard` と repo の写し)。
 //!
-//! - `GET /tenko/dashboard` — 未消費の予定の数・進行中と中断中のセッションの数・今日の完了と取消の数と、
-//!   超過した予定 (古い順)
+//! - `GET /tenko/dashboard` — 未消費の予定の数・進行中と中断中 (「中断で終了」していない) のセッションの数・今日の完了と
+//!   取消と「中断で終了」(`interrupt_closed_at`、migration 262) の数と、超過した予定 (古い順)
 //!
 //! 「今日」は DB の `CURRENT_DATE` (rust と同じ)。超過の規則は予定超過の通知と同じ ([`crate::overdue::sql::IS_OVERDUE`]):
 //! 予定の時刻 + テナントの分数 (`tenko_settings.overdue_minutes`、行が無ければ 60) を過ぎても点呼が完了していない予定
@@ -31,6 +31,8 @@ pub struct Dashboard {
     pub interrupted_sessions: i64,
     pub completed_today: i64,
     pub cancelled_today: i64,
+    /// 今日「中断で終了」した中断 (rust に無い。Refs ippoan/alc-app#676)
+    pub interrupt_closed_today: i64,
     pub overdue_schedules: Vec<TenkoSchedule>,
 }
 
@@ -39,13 +41,14 @@ impl TxOutput for Dashboard {}
 pub mod sql {
     use super::*;
 
-    /// 5 つの件数を 1 文で。$1 tenant_id
+    /// 6 つの件数を 1 文で (中断中は「中断で終了」していないものだけ)。$1 tenant_id
     pub const COUNTS: &str = "SELECT \
          (SELECT COUNT(*) FROM alc_api.tenko_schedules WHERE tenant_id = $1 AND consumed = FALSE), \
          (SELECT COUNT(*) FROM alc_api.tenko_sessions WHERE tenant_id = $1 AND status NOT IN ('completed', 'cancelled', 'interrupted')), \
-         (SELECT COUNT(*) FROM alc_api.tenko_sessions WHERE tenant_id = $1 AND status = 'interrupted'), \
+         (SELECT COUNT(*) FROM alc_api.tenko_sessions WHERE tenant_id = $1 AND status = 'interrupted' AND interrupt_closed_at IS NULL), \
          (SELECT COUNT(*) FROM alc_api.tenko_sessions WHERE tenant_id = $1 AND status = 'completed' AND completed_at >= CURRENT_DATE), \
-         (SELECT COUNT(*) FROM alc_api.tenko_sessions WHERE tenant_id = $1 AND status = 'cancelled' AND completed_at >= CURRENT_DATE)";
+         (SELECT COUNT(*) FROM alc_api.tenko_sessions WHERE tenant_id = $1 AND status = 'cancelled' AND completed_at >= CURRENT_DATE), \
+         (SELECT COUNT(*) FROM alc_api.tenko_sessions WHERE tenant_id = $1 AND status = 'interrupted' AND interrupt_closed_at >= CURRENT_DATE)";
 
     /// 超過した予定 (古い順。規則は [`IS_OVERDUE`] = 通知と同じ)。$1 tenant_id。列は `SCHEDULE_COLUMNS` を `s.` つきで
     pub const OVERDUE: &str = concatcp!(
@@ -73,6 +76,7 @@ pub async fn dashboard(pg: &mut PgClient, tenant_id: Uuid, dev: bool) -> Result<
                 interrupted_sessions: c.get(2),
                 completed_today: c.get(3),
                 cancelled_today: c.get(4),
+                interrupt_closed_today: c.get(5),
                 overdue_schedules: rows.iter().map(schedule).collect(),
             })
         })

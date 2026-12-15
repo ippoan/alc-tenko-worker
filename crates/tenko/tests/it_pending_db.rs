@@ -15,7 +15,7 @@ use support::{
 };
 use tenko::deliver::{deliver_all, HttpResult, Sender, Sleeper, WebhookHttp};
 use tenko::it_pending::{run, tenants};
-use tenko::mail::{notify_all, SharedMailer, GROUP};
+use tenko::mail::{notify_all, SharedMailer, GROUP, NOTICE_GROUP};
 use uuid::Uuid;
 
 type Logs = Arc<StdMutex<Vec<String>>>;
@@ -50,10 +50,13 @@ async fn set_start(id: Uuid, started_at: &str, location: Option<&str>) {
 #[tokio::test]
 async fn pending_it_tenko_is_mailed_once_per_tenant() {
     let t = tenant().await;
-    let g = notify_group(t, GROUP).await;
+    let g = notify_group(t, NOTICE_GROUP).await;
     let (a, b) = (addr(t, "a"), addr(t, "b"));
     notify_member(t, g, Some(&a), true).await;
     notify_member(t, g, Some(&b), true).await;
+    // グループ「点呼の異常」の宛先には送らない (知らせは「点呼通知」だけ)
+    let anomaly = notify_group(t, GROUP).await;
+    notify_member(t, anomaly, Some(&addr(t, "anomaly")), true).await;
     let emp = employee(t, "判定 待子").await;
     let newer = session(t, emp, "IT点呼", "judgment_pending", false, None).await;
     set_start(newer, "2026-11-17T00:30:00Z", Some("第一営業所")).await;
@@ -75,7 +78,7 @@ async fn pending_it_tenko_is_mailed_once_per_tenant() {
 
     // 判定済みしか無いテナント (グループ・宛先は在る) と、判定待ちが dev だけのテナント
     let done = tenant().await;
-    let dg = notify_group(done, GROUP).await;
+    let dg = notify_group(done, NOTICE_GROUP).await;
     notify_member(done, dg, Some(&addr(done, "d")), true).await;
     let demp = employee(done, "済み 一郎").await;
     session(
@@ -105,7 +108,7 @@ async fn pending_it_tenko_is_mailed_once_per_tenant() {
         assert_eq!(mails.len(), 1);
         assert_eq!(
             mails[0].subject,
-            "【点呼の異常】IT点呼 の判定待ちが 2 件あります"
+            "【点呼通知】IT点呼 の判定待ちが 2 件あります"
         );
         assert_eq!(
             mails[0].body,
@@ -116,6 +119,7 @@ async fn pending_it_tenko_is_mailed_once_per_tenant() {
         );
     }
     assert!(mailer.sent_to(&addr(done, "d")).is_empty());
+    assert!(mailer.sent_to(&addr(t, "anomaly")).is_empty());
     // ログは固定の語だけ (宛先・名前・tenant_id を出さない)
     for l in logs.lock().unwrap().iter() {
         assert!(l.starts_with("tenko: "), "{l}");
@@ -212,9 +216,11 @@ impl Sleeper for NoSleep {
 async fn fired_it_tenko_pending_is_mailed_not_webhooked() {
     let app = support::app().await;
     let t = tenant().await;
-    let g = notify_group(t, GROUP).await;
+    let g = notify_group(t, NOTICE_GROUP).await;
     let a = addr(t, "a");
     notify_member(t, g, Some(&a), true).await;
+    let anomaly = notify_group(t, GROUP).await;
+    notify_member(t, anomaly, Some(&addr(t, "anomaly")), true).await;
 
     let body = Some(json!({
         "event_type": "it_tenko_pending",
@@ -243,10 +249,11 @@ async fn fired_it_tenko_pending_is_mailed_not_webhooked() {
     let mailer = Arc::new(FakeMailer::default());
     let got = notify_all(&app.pg, Some(&shared(&mailer)), &sink(&app.logs), &events).await;
     assert_eq!(got, (1, 0));
+    assert!(mailer.sent_to(&addr(t, "anomaly")).is_empty());
     let mails = mailer.sent_to(&a);
     assert_eq!(
         mails[0].subject,
-        "【点呼の異常】IT点呼 の着信がありました (運行管理者の判定待ち)"
+        "【点呼通知】IT点呼 の着信がありました (運行管理者の判定待ち)"
     );
     assert!(mails[0].body.contains("乗務員: 着信 四郎\n"));
     assert!(mails[0]

@@ -328,6 +328,16 @@ async fn dashboard_counts() {
         let s = session(t, e, "自動点呼", status, false, None).await;
         su.execute("UPDATE alc_api.tenko_sessions SET completed_at = now() WHERE id = $1 AND status IN ('completed', 'cancelled')", &[&s]).await.unwrap();
     }
+    // 「中断で終了」した中断 (今日 1 件・昨日 1 件) は中断中に数えない。今日の分だけ interrupt_closed_today
+    for at in ["now()", "now() - interval '1 day'"] {
+        let s = session(t, e, "自動点呼", "interrupted", false, None).await;
+        su.execute(
+            &format!("UPDATE alc_api.tenko_sessions SET interrupt_closed_at = {at} WHERE id = $1"),
+            &[&s],
+        )
+        .await
+        .unwrap();
+    }
     let got = call(&app, "GET", "/api/tenko/dashboard", Some(t), None).await;
     assert_eq!(got.status, 200);
     let v = got.json();
@@ -337,9 +347,10 @@ async fn dashboard_counts() {
             v["active_sessions"].clone(),
             v["interrupted_sessions"].clone(),
             v["completed_today"].clone(),
-            v["cancelled_today"].clone()
+            v["cancelled_today"].clone(),
+            v["interrupt_closed_today"].clone()
         ),
-        (json!(2), json!(1), json!(1), json!(1), json!(1))
+        (json!(2), json!(1), json!(1), json!(1), json!(1), json!(1))
     );
     assert_eq!(v["overdue_schedules"].as_array().unwrap().len(), 1);
     // dev の軸は空

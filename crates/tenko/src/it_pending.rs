@@ -2,7 +2,7 @@
 //!
 //! IT点呼 は運行管理者が判定 (`manager_judgment`) を付けて完了する。判定の付かないまま何日も残ることがあったため、
 //! 毎朝 06:00 (日本時間。worker の Cron Trigger [`CRON`] = 21:00 UTC、本番だけ) に、判定待ちの IT点呼 を持つテナントの
-//! notify のグループ「点呼の異常」のメンバーへ 1 人 1 通、判定待ちの一覧を送る ([`crate::mail::send_to_group`])。
+//! notify のグループ「点呼通知」([`crate::mail::NOTICE_GROUP`]) のメンバーへ 1 人 1 通、判定待ちの一覧を送る ([`crate::mail::send_to_group`])。
 //!
 //! - 判定待ち = 点呼方法が `IT点呼` で判定が空 (status は問わない)。管理画面の判定待ちの一覧
 //!   (`GET /tenko/sessions?tenko_method=IT点呼&judgment_pending=true`) と同じ定義で、件数が一致する
@@ -24,8 +24,8 @@ use tokio_postgres::Error;
 use uuid::Uuid;
 
 use crate::mail::{
-    jst_time, or_unknown, send_to_group, tenko_type_label, SharedMailer, FOOTER, SUBJECT_PREFIX,
-    UNKNOWN,
+    jst_time, or_unknown, send_to_group, tenko_type_label, SharedMailer, FOOTER, NOTICE_GROUP,
+    NOTICE_SUBJECT_PREFIX, UNKNOWN,
 };
 use crate::LogSink;
 
@@ -128,10 +128,10 @@ pub fn compose(list: &[Pending]) -> Option<(String, String)> {
         "{title}。運行管理者の判定を付けてください。\n\n{}\n{FOOTER}",
         lines.join("\n")
     );
-    Some((format!("{SUBJECT_PREFIX}{title}"), body))
+    Some((format!("{NOTICE_SUBJECT_PREFIX}{title}"), body))
 }
 
-/// 1 回のまとめ (Cron から毎朝)。テナントごとに判定待ちを読み、1 件以上あればグループ「点呼の異常」へ送る。
+/// 1 回のまとめ (Cron から毎朝)。テナントごとに判定待ちを読み、1 件以上あればグループ「点呼通知」へ送る。
 /// DB の失敗は固定の語でログに出し、次へ進む。返すのは (送れた数, 失敗した数) の合計
 pub async fn run(
     pg: Arc<Mutex<PgClient>>,
@@ -166,7 +166,8 @@ pub async fn run(
             }
         };
         let mails: Vec<(String, String)> = compose(&found).into_iter().collect();
-        let (s, f) = send_to_group(&pg, mailer.as_ref(), &log, tenant_id, &mails).await;
+        let (s, f) =
+            send_to_group(&pg, mailer.as_ref(), &log, tenant_id, NOTICE_GROUP, &mails).await;
         sent += s;
         failed += f;
     }
@@ -206,7 +207,7 @@ mod tests {
             },
         ];
         let (subject, body) = compose(&list).unwrap();
-        assert_eq!(subject, "【点呼の異常】IT点呼 の判定待ちが 2 件あります");
+        assert_eq!(subject, "【点呼通知】IT点呼 の判定待ちが 2 件あります");
         assert_eq!(
             body,
             "IT点呼 の判定待ちが 2 件あります。運行管理者の判定を付けてください。\n\n\
