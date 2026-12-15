@@ -2,7 +2,7 @@
 //!
 //! - `GET /tenko/records` (`?employee_id=&tenko_type=&status=&tenko_method=&device_id=&office_id=&date_from=&date_to=&page=&per_page=`)
 //!   — 一覧 (記録の新しい順)。端末・営業所は記録の測定 (`record_data` の `measurement_id`) の端末で絞る (Refs ippoan/alc-app#676)
-//!   期間 (`date_from`・`date_to`) は点呼の開始 (セッションの `started_at`。引けなければ記録の時刻) で比べる
+//!   期間 (`date_from`・`date_to`) は点呼の開始 (セッションの `started_at`。NULL なら記録の時刻) で比べる
 //! - `GET /tenko/records/csv` — 同じ絞り込みの全件の CSV (BOM 付き)。判定 (運行管理者の OK/NG・理由・判定した人の名前・
 //!   代替措置) は記録に紐づく判定の表 (alc-migrations 220。追記だけ) の最新の行から、無ければ点呼のセッションから引き、
 //!   対面で確定した IT点呼 は点呼方法を「対面点呼」に読み替える
@@ -65,7 +65,8 @@ pub mod sql {
     use super::*;
 
     /// 期間の絞り込みで比べる時刻: 記録に結ばれた点呼のセッションの開始 (`started_at`。画面の点呼の一覧と同じ基準)。
-    /// セッションが引けない (別テナント)・開始が NULL の記録は記録の時刻 (`recorded_at`) に倒す。並び順は記録の時刻のまま
+    /// 開始が NULL のセッションの記録は記録の時刻 (`recorded_at`) に倒す (記録とセッションは (tenant_id, session_id) の FK で
+    /// 結ばれているので、セッションが引けない記録は無い)。並び順は記録の時刻のまま
     pub const PERIOD_AT: &str = "COALESCE((SELECT s2.started_at FROM alc_api.tenko_sessions s2 \
          WHERE s2.id = r.session_id AND s2.tenant_id = r.tenant_id), r.recorded_at)";
 

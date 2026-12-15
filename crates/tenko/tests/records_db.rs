@@ -587,14 +587,12 @@ async fn list_and_csv_filter_by_method_device_office() {
 }
 
 /// 期間は点呼の開始 (セッションの started_at) で比べる (画面の点呼の一覧と同じ基準。Refs ippoan/alc-app#676)。
-/// セッションが引けない (別テナント)・開始が NULL の記録は記録の時刻で比べる。並び順は記録の時刻のまま。一覧と CSV の両方
+/// 開始が NULL のセッションの記録は記録の時刻で比べる。並び順は記録の時刻のまま。一覧と CSV の両方
 #[tokio::test]
 async fn period_filters_by_session_start() {
     let app = app().await;
     let t = tenant().await;
-    let other = tenant().await;
     let e = employee(t, "期間 一郎").await;
-    let eo = employee(other, "他社 三郎").await;
     let started = |s: uuid::Uuid, at: &'static str| async move {
         admin()
             .await
@@ -616,10 +614,6 @@ async fn period_filters_by_session_start() {
     // 開始が NULL のセッション → 記録の時刻 (期間内)
     let s3 = session(t, e, "自動点呼", "completed", false, None).await;
     let r_null = record(t, s3, e, "2026-12-10T12:00:00Z", false, &[]).await;
-    // 別テナントのセッションを指す記録 (開始は期間外) → 記録の時刻 (期間内)
-    let so = session(other, eo, "自動点呼", "completed", false, None).await;
-    started(so, "2026-12-01T00:00:00Z").await;
-    let r_foreign = record(t, so, e, "2026-12-10T13:00:00Z", false, &[]).await;
 
     let q = "?date_from=2026-12-10T00:00:00Z&date_to=2026-12-10T23:59:59Z";
     let v = call(
@@ -638,8 +632,8 @@ async fn period_filters_by_session_start() {
         .map(|r| r["id"].clone())
         .collect();
     // 並びは記録の時刻の新しい順
-    assert_eq!(ids, vec![json!(r_in), json!(r_foreign), json!(r_null)]);
-    assert_eq!(v["total"], json!(3));
+    assert_eq!(ids, vec![json!(r_in), json!(r_null)]);
+    assert_eq!(v["total"], json!(2));
     let got = call(
         &app,
         "GET",
@@ -652,8 +646,5 @@ async fn period_filters_by_session_start() {
     let text = String::from_utf8(got.body[3..].to_vec()).unwrap();
     let mut rdr = csv::Reader::from_reader(text.as_bytes());
     let csv_ids: Vec<String> = rdr.records().map(|r| r.unwrap()[0].to_string()).collect();
-    assert_eq!(
-        csv_ids,
-        vec![r_in.to_string(), r_foreign.to_string(), r_null.to_string()]
-    );
+    assert_eq!(csv_ids, vec![r_in.to_string(), r_null.to_string()]);
 }
