@@ -135,6 +135,13 @@ pub mod sql {
              WHERE ti.tenant_id = r.tenant_id AND ti.session_id = r.session_id), \
          m.video_url IS NOT NULL";
 
+    /// 親の点呼の記録 (CSV の最後の列)。中断を再開した子の点呼はセッションに親 (`parent_session_id`、alc-migrations 259) を持つ。
+    /// `tenko_records.session_id` は一意でないので、親のセッションの記録のうち最新の 1 件
+    pub const PARENT_RECORD: &str =
+        " LEFT JOIN LATERAL (SELECT pr.id FROM alc_api.tenko_records pr \
+         WHERE pr.tenant_id = r.tenant_id AND pr.session_id = s.parent_session_id \
+         ORDER BY pr.recorded_at DESC LIMIT 1) p ON true";
+
     pub const CSV: &str = concatcp!(
         "SELECT ",
         RECORD_COLUMNS,
@@ -146,7 +153,7 @@ pub mod sql {
          f.judgment, f.reason, f.judged_by_name, f.created_at, j.created_at, \
          m.bp_measured_at, m.medical_measured_at, ",
         MEDIA_FLAGS,
-        " FROM alc_api.tenko_records r \
+        ", p.id FROM alc_api.tenko_records r \
          LEFT JOIN alc_api.tenko_sessions s ON s.id = r.session_id AND s.tenant_id = r.tenant_id \
          LEFT JOIN alc_api.employees e ON e.id = s.manager_judgment_by AND e.tenant_id = r.tenant_id \
          LEFT JOIN LATERAL (SELECT jj.id, jj.judgment, jj.reason, jj.method, jj.judged_by_name, jj.alternative_measure, jj.created_at \
@@ -157,6 +164,7 @@ pub mod sql {
              ORDER BY jf.created_at, jf.id LIMIT 1) f ON true \
          LEFT JOIN alc_api.measurements m ON m.tenant_id = r.tenant_id AND m.id = ",
         MEASUREMENT_ID,
+        PARENT_RECORD,
         " WHERE ",
         WHERE,
         " ORDER BY r.recorded_at DESC"
@@ -320,7 +328,7 @@ fn opt<T: ToString>(v: Option<T>) -> String {
 }
 
 /// 時刻は日本時間 (+09:00) の RFC 3339 (形式によらない)。無ければ空欄
-fn time(v: Option<DateTime<Utc>>) -> String {
+pub(crate) fn time(v: Option<DateTime<Utc>>) -> String {
     v.map_or(String::new(), |t| {
         t.with_timezone(&FixedOffset::east_opt(9 * 3600).expect("+09:00"))
             .to_rfc3339()
@@ -434,8 +442,8 @@ pub mod ja {
 
 /// CSV の見出し (rust の 39 列 + 自己点検表の 8 列。record_data から読む 9 列のあとに、安全の判定の基準値との差 3 列
 /// (業務前 二十三 ヌ。`safety_judgment.medical_diffs`))、判定の最初と最新の 5 列、血圧の測定時刻・測定元の 2 列、
-/// 本人確認の写真・録画と吹きかけの録画の有無の 3 列 ([`sql::MEDIA_FLAGS`])
-pub const CSV_HEADER: [&str; 57] = [
+/// 本人確認の写真・録画と吹きかけの録画の有無の 3 列 ([`sql::MEDIA_FLAGS`])、親の点呼の記録の ID ([`sql::PARENT_RECORD`])
+pub const CSV_HEADER: [&str; 58] = [
     "record_id",
     "employee_name",
     "tenko_type",
@@ -493,10 +501,11 @@ pub const CSV_HEADER: [&str; 57] = [
     "identity_has_face_photo",
     "identity_has_clip",
     "blow_has_video",
+    "parent_record_id",
 ];
 
 /// 日本語の見出し ([`CSV_HEADER`] と同じ順。alc-app の `TENKO_CSV_HEADER_JA` の写し。括弧は自動点呼の告示の記録事項の項目)
-pub const CSV_HEADER_JA: [&str; 57] = [
+pub const CSV_HEADER_JA: [&str; 58] = [
     "記録ID",
     "乗務員 (業務前 要件20・23 のロ / 業務後 要件11・14 のロ)",
     "点呼種別",
@@ -554,6 +563,7 @@ pub const CSV_HEADER_JA: [&str; 57] = [
     "本人確認の写真 (業務前 要件20・23 のト / 業務後 要件11・14 のト)",
     "本人確認の録画 (業務前 要件20・23 のチ / 業務後 要件11・14 のチ)",
     "吹きかけの録画 (業務前 要件20・23 のチ / 業務後 要件11・14 のチ)",
+    "親の点呼の記録ID",
 ];
 
 /// 記録 1 件の CSV の行
@@ -644,6 +654,7 @@ pub fn csv_row(r: &TenkoRecord, f: CsvFormat) -> Vec<String> {
         f.flag(Some(r.identity_has_face_photo)),
         f.flag(Some(r.identity_has_clip)),
         f.flag(Some(r.blow_has_video)),
+        opt(r.parent_record_id),
     ]
 }
 

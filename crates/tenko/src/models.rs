@@ -144,6 +144,10 @@ pub struct TenkoRecord {
     pub identity_has_clip: bool,
     #[serde(skip)]
     pub blow_has_video: bool,
+    /// 親の点呼 (中断を再開した子の点呼の `tenko_sessions.parent_session_id`。alc-migrations 259) の記録の ID
+    /// (`records::sql::PARENT_RECORD`)。CSV だけが引き、JSON には出さない。親が無い・親の記録が無ければ None
+    #[serde(skip)]
+    pub parent_record_id: Option<Uuid>,
 }
 
 /// 記録の列 (別名 `r` の表から)。[`record`] がこの順に読む
@@ -156,7 +160,7 @@ pub const RECORD_COLUMNS: &str = "r.id, r.tenant_id, r.session_id, r.employee_id
      r.resumed_at, r.resume_reason";
 
 /// [`RECORD_COLUMNS`] の後ろに判定の 5 欄 (judgment, reason, method, by_name, alternative_measure) と、最初の判定の 4 欄
-/// (judgment, reason, by_name, 時刻)・最新の判定の時刻、測定の血圧の時刻・医療の測定の時刻、写真・録画の印 3 つを足した行なら `with_judgment`
+/// (judgment, reason, by_name, 時刻)・最新の判定の時刻、測定の血圧の時刻・医療の測定の時刻、写真・録画の印 3 つ、親の点呼の記録の ID を足した行なら `with_judgment`
 pub fn record(r: &Row, with_judgment: bool) -> TenkoRecord {
     let judgment = |i: usize| -> Option<String> {
         if with_judgment {
@@ -216,6 +220,7 @@ pub fn record(r: &Row, with_judgment: bool) -> TenkoRecord {
         identity_has_face_photo: with_judgment && r.get::<_, bool>(47),
         identity_has_clip: with_judgment && r.get::<_, bool>(48),
         blow_has_video: with_judgment && r.get::<_, bool>(49),
+        parent_record_id: if with_judgment { r.get(50) } else { None },
     }
 }
 

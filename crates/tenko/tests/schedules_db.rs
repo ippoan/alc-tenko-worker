@@ -367,7 +367,7 @@ async fn settings_get_put() {
         (got.status, got.json()),
         (
             200,
-            json!({ "overdue_minutes": 60, "vitals_auto_remote": false })
+            json!({ "overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
         )
     );
 
@@ -398,7 +398,7 @@ async fn settings_get_put() {
         call(&app, "GET", "/api/tenko/settings", Some(t), None)
             .await
             .json(),
-        json!({ "overdue_minutes": 60, "vitals_auto_remote": false })
+        json!({ "overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
     );
 
     // 境界ちょうどは通り、upsert (行が在っても置き換わる)
@@ -415,7 +415,7 @@ async fn settings_get_put() {
             (r.status, r.json()),
             (
                 200,
-                json!({ "overdue_minutes": m, "vitals_auto_remote": false })
+                json!({ "overdue_minutes": m, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
             )
         );
     }
@@ -423,7 +423,7 @@ async fn settings_get_put() {
         call(&app, "GET", "/api/tenko/settings", Some(t), None)
             .await
             .json(),
-        json!({ "overdue_minutes": 90, "vitals_auto_remote": false })
+        json!({ "overdue_minutes": 90, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
     );
 
     // 企業オプション「自動で遠隔点呼へ」: 送れば変わり、省略すれば今の値のまま (分数だけ送る画面を壊さない)
@@ -439,7 +439,7 @@ async fn settings_get_put() {
         (r.status, r.json()),
         (
             200,
-            json!({ "overdue_minutes": 90, "vitals_auto_remote": true })
+            json!({ "overdue_minutes": 90, "vitals_auto_remote": true, "vitals_out_of_range_action": "auto_remote" })
         )
     );
     let r = call(
@@ -454,7 +454,7 @@ async fn settings_get_put() {
         (r.status, r.json()),
         (
             200,
-            json!({ "overdue_minutes": 45, "vitals_auto_remote": true })
+            json!({ "overdue_minutes": 45, "vitals_auto_remote": true, "vitals_out_of_range_action": "auto_remote" })
         )
     );
     let r = call(
@@ -481,7 +481,7 @@ async fn settings_get_put() {
         (r.status, r.json()),
         (
             200,
-            json!({ "overdue_minutes": 90, "vitals_auto_remote": false })
+            json!({ "overdue_minutes": 90, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
         )
     );
     let rows: i64 = admin()
@@ -499,7 +499,7 @@ async fn settings_get_put() {
         call(&app, "GET", "/api/tenko/settings", Some(other), None)
             .await
             .json(),
-        json!({ "overdue_minutes": 60, "vitals_auto_remote": false })
+        json!({ "overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
     );
     // テナントのヘッダーが無ければ 401
     assert_eq!(
@@ -508,6 +508,103 @@ async fn settings_get_put() {
             .status,
         401
     );
+    assert!(app.logs().is_empty());
+}
+
+/// 許容幅外のときの動き (3 択) と旧 bool の互換: 新しい値は旧列も揃え、旧 bool の false は auto_remote だけを
+/// interrupt に戻す (古い画面が cancel を潰さない)。3 値以外は 400
+#[tokio::test]
+async fn settings_out_of_range_action_and_legacy_bool() {
+    let app = app().await;
+    let t = tenant().await;
+    let put = |body: Value| {
+        let app = &app;
+        async move {
+            let r = call(app, "PUT", "/api/tenko/settings", Some(t), Some(body)).await;
+            (r.status, r.json())
+        }
+    };
+    let expect = |remote: bool, action: &str| {
+        (
+            200,
+            json!({ "overdue_minutes": 60, "vitals_auto_remote": remote, "vitals_out_of_range_action": action }),
+        )
+    };
+
+    // 行が無いところへ旧 bool の true → auto_remote
+    assert_eq!(
+        put(json!({ "overdue_minutes": 60, "vitals_auto_remote": true })).await,
+        expect(true, "auto_remote")
+    );
+    // 新しい値: 旧列も揃える
+    for (action, remote) in [
+        ("cancel", false),
+        ("auto_remote", true),
+        ("interrupt", false),
+        ("cancel", false),
+    ] {
+        assert_eq!(
+            put(json!({ "overdue_minutes": 60, "vitals_out_of_range_action": action })).await,
+            expect(remote, action),
+            "{action}"
+        );
+    }
+    // cancel のときの旧 bool の false は cancel のまま
+    assert_eq!(
+        put(json!({ "overdue_minutes": 60, "vitals_auto_remote": false })).await,
+        expect(false, "cancel")
+    );
+    // 分数だけ (どちらも無い) は今の値のまま
+    assert_eq!(
+        put(json!({ "overdue_minutes": 60 })).await,
+        expect(false, "cancel")
+    );
+    // 旧 bool の true は cancel からでも auto_remote へ、続く false は interrupt へ戻す
+    assert_eq!(
+        put(json!({ "overdue_minutes": 60, "vitals_auto_remote": true })).await,
+        expect(true, "auto_remote")
+    );
+    assert_eq!(
+        put(json!({ "overdue_minutes": 60, "vitals_auto_remote": false })).await,
+        expect(false, "interrupt")
+    );
+    // 両方来たら新しい値が勝つ
+    assert_eq!(
+        put(json!({ "overdue_minutes": 60, "vitals_out_of_range_action": "cancel", "vitals_auto_remote": true })).await,
+        expect(false, "cancel")
+    );
+    // 3 値以外・型違いは 400 で、保存されない
+    for bad in [json!("stop"), json!(""), json!(1), json!(null)] {
+        let (status, body) =
+            put(json!({ "overdue_minutes": 60, "vitals_out_of_range_action": bad })).await;
+        if bad.is_null() {
+            // null は省略と同じ (今の値のまま)
+            assert_eq!((status, body), expect(false, "cancel"));
+        } else {
+            assert_eq!(
+                (status, body["error"].clone()),
+                (400, json!("invalid_body")),
+                "{bad}"
+            );
+        }
+    }
+    assert_eq!(
+        call(&app, "GET", "/api/tenko/settings", Some(t), None)
+            .await
+            .json(),
+        expect(false, "cancel").1
+    );
+    // 新しい値で入れた行 (旧 bool なし) も
+    let fresh = tenant().await;
+    let r = call(
+        &app,
+        "PUT",
+        "/api/tenko/settings",
+        Some(fresh),
+        Some(json!({ "overdue_minutes": 60, "vitals_out_of_range_action": "cancel" })),
+    )
+    .await;
+    assert_eq!((r.status, r.json()), expect(false, "cancel"));
     assert!(app.logs().is_empty());
 }
 

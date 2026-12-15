@@ -25,11 +25,11 @@ description: alc-tenko-worker (点呼 tenko の Cloudflare Worker `alc-tenko` �
 
 | モジュール | 口 (`/api` の下) | 一言 |
 |---|---|---|
-| `records.rs` | `GET /tenko/records`・`/tenko/records/csv` | 点呼の記録の一覧・CSV |
+| `records.rs` | `GET /tenko/records`・`/tenko/records/csv` | 点呼の記録の一覧・CSV (58 列、最後は親の点呼の記録 ID。時刻は日本時間 `records::time`) |
 | `schedules.rs` | `/tenko/schedules` (GET・POST)・`/batch`・`/{id}` (GET・PUT・DELETE)・`/pending/{employee_id}` | 点呼の予定 |
-| `settings.rs` | `GET`・`PUT /tenko/settings` | 予定超過の分数 (行が無ければ 60) |
+| `settings.rs` | `GET`・`PUT /tenko/settings` | 予定超過の分数 (行が無ければ 60) と許容幅外のときの動き `vitals_out_of_range_action` (interrupt / auto_remote / cancel。旧 bool `vitals_auto_remote` も受けて揃える) |
 | `baselines.rs` | `/tenko/health-baselines`・`/{employee_id}` | 健康の基準値 |
-| `failures.rs` | `/tenko/equipment-failures`・`/csv`・`/{id}`・`/{id}/history` | 機器故障 |
+| `failures.rs` | `/tenko/equipment-failures`・`/csv`・`/{id}`・`/{id}/history` | 機器故障 (CSV の時刻は日本時間) |
 | `webhooks.rs` | `/tenko/webhooks`・`/{id}`・`/{id}/deliveries` | webhook の設定と配信の記録 (送信はしない) |
 | `dashboard.rs` | `GET /tenko/dashboard` | 件数と予定超過 (`overdue::sql::IS_OVERDUE` を共有) |
 | `daily_health.rs` | `GET /tenko/daily-health-status` | 日々の健康状態 |
