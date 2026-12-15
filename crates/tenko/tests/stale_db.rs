@@ -49,7 +49,7 @@ async fn consumed_by(t: Uuid, emp: Uuid, session: Uuid, notified: bool) {
             "INSERT INTO alc_api.tenko_schedules \
              (tenant_id, employee_id, tenko_type, responsible_manager_name, scheduled_at, consumed, \
               consumed_by_session_id, overdue_notified_at) \
-             VALUES ($1, $2, 'pre_operation', 'm', now() - interval '3 hours', TRUE, $3, \
+             VALUES ($1, $2, 'post_operation', 'm', now() - interval '3 hours', TRUE, $3, \
                      CASE WHEN $4 THEN now() END)",
             &[&t, &emp, &session, &notified],
         )
