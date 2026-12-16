@@ -262,7 +262,10 @@ async fn csv_reads_judgment_and_rewrites_method() {
             "identity_has_face_photo",
             "identity_has_clip",
             "blow_has_video",
-            "parent_record_id"
+            "parent_record_id",
+            "interrupt_close_reason",
+            "interrupt_closed_by_name",
+            "interrupt_closed_at"
         ]
     );
     let h = rdr.headers().unwrap().clone();
