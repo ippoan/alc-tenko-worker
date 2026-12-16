@@ -2,7 +2,12 @@
 //!
 //! - `POST /tenko/schedules` (201) — 1 件作る。`GET /tenko/schedules` (`?employee_id=&tenko_type=&consumed=&date_from=&date_to=&page=&per_page=`) — 一覧 (予定の新しい順)
 //! - `POST /tenko/schedules/batch` (201) — まとめて作る (空は 400)
-//! - `GET`・`PUT`・`DELETE /tenko/schedules/{id}` — 1 件・更新 (null の欄は変えない)・削除 (204)。消費済みは更新も削除もしない (404)
+//! - `GET`・`PUT`・`DELETE /tenko/schedules/{id}` — 1 件・更新 (null の欄は変えない)・削除 (204)。消費済みは更新も削除もしない (404)。
+//!   ただし本文が `overdue_notify` だけの更新 (印だけ) は消費済みの予定にも効く
+//!
+//! 予定超過を通知するかの印 `overdue_notify` (migration 266、Refs ippoan/alc-app#676): false の予定は予定超過の通知にも
+//! 期限超過の一覧にも入らない ([`crate::overdue::sql::IS_OVERDUE`])。作成で省けば true、更新で省けば今のまま。
+//! 一覧から 1 件ずつ切り替える (業務前と一緒に作る業務後の予定は、企業設定 [`crate::settings`] の初期値で作る)
 //! - `GET /tenko/schedules/pending/{employee_id}` — 乗務員の未消費の予定 (予定の古い順。キオスク)
 //!
 //! 種類は `pre_operation`・`post_operation` だけ。業務前は指示事項が要る (どちらも外れたら 400)。
@@ -39,6 +44,20 @@ pub struct UpdateSchedule {
     /// null・省略は変えない
     #[serde(default)]
     pub vehicle_number: Option<String>,
+    /// 予定超過を通知するか。null・省略は変えない
+    #[serde(default)]
+    pub overdue_notify: Option<bool>,
+}
+
+impl UpdateSchedule {
+    /// 印 (`overdue_notify`) だけを変える更新か。消費済みの予定にも効かせる
+    pub fn notify_only(&self) -> bool {
+        self.overdue_notify.is_some()
+            && self.responsible_manager_name.is_none()
+            && self.scheduled_at.is_none()
+            && self.instruction.is_none()
+            && self.vehicle_number.is_none()
+    }
 }
 
 /// rust の `TenkoScheduleFilter`
@@ -65,10 +84,10 @@ pub struct SchedulesResponse {
 pub mod sql {
     use super::*;
 
-    /// 1 件作る。$1 tenant_id / $2 employee_id / $3 tenko_type / $4 responsible_manager_name / $5 scheduled_at / $6 instruction / $7 vehicle_number
+    /// 1 件作る。$1 tenant_id / $2 employee_id / $3 tenko_type / $4 responsible_manager_name / $5 scheduled_at / $6 instruction / $7 vehicle_number / $8 overdue_notify
     pub const INSERT: &str = concatcp!(
-        "INSERT INTO alc_api.tenko_schedules (tenant_id, employee_id, tenko_type, responsible_manager_name, scheduled_at, instruction, vehicle_number) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ",
+        "INSERT INTO alc_api.tenko_schedules (tenant_id, employee_id, tenko_type, responsible_manager_name, scheduled_at, instruction, vehicle_number, overdue_notify) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ",
         SCHEDULE_COLUMNS
     );
 
@@ -98,15 +117,18 @@ pub mod sql {
         " FROM alc_api.tenko_schedules WHERE id = $1 AND tenant_id = $2"
     );
 
-    /// 更新 (未消費だけ。null の欄は変えない)。$1 responsible_manager_name / $2 scheduled_at / $3 instruction / $4 id / $5 tenant_id / $6 vehicle_number
+    /// 更新 (null の欄は変えない)。未消費だけ、ただし $8 (印だけの更新) なら消費済みにも効く。
+    /// $1 responsible_manager_name / $2 scheduled_at / $3 instruction / $4 id / $5 tenant_id / $6 vehicle_number /
+    /// $7 overdue_notify / $8 印だけの更新か
     pub const UPDATE: &str = concatcp!(
         "UPDATE alc_api.tenko_schedules SET \
              responsible_manager_name = COALESCE($1, responsible_manager_name), \
              scheduled_at = COALESCE($2, scheduled_at), \
              instruction = COALESCE($3, instruction), \
              vehicle_number = COALESCE($6, vehicle_number), \
+             overdue_notify = COALESCE($7, overdue_notify), \
              updated_at = NOW() \
-         WHERE id = $4 AND tenant_id = $5 AND consumed = FALSE RETURNING ",
+         WHERE id = $4 AND tenant_id = $5 AND (consumed = FALSE OR $8) RETURNING ",
         SCHEDULE_COLUMNS
     );
 
@@ -144,7 +166,7 @@ pub async fn create(
             set_device_dev(tx, dev).await?;
             let mut out = Vec::with_capacity(inputs.len());
             for s in &inputs {
-                let args: [Arg; 7] = [
+                let args: [Arg; 8] = [
                     (&tenant_id, Type::UUID),
                     (&s.employee_id, Type::UUID),
                     (&s.tenko_type, Type::TEXT),
@@ -152,6 +174,7 @@ pub async fn create(
                     (&s.scheduled_at, Type::TIMESTAMPTZ),
                     (&s.instruction, Type::TEXT),
                     (&s.vehicle_number, Type::TEXT),
+                    (&s.overdue_notify, Type::BOOL),
                 ];
                 out.push(schedule(&tx.query_typed_one(sql::INSERT, &args).await?));
             }
@@ -220,13 +243,16 @@ pub async fn update(
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             set_device_dev(tx, dev).await?;
-            let args: [Arg; 6] = [
+            let notify_only = input.notify_only();
+            let args: [Arg; 8] = [
                 (&input.responsible_manager_name, Type::TEXT),
                 (&input.scheduled_at, Type::TIMESTAMPTZ),
                 (&input.instruction, Type::TEXT),
                 (&id, Type::UUID),
                 (&tenant_id, Type::UUID),
                 (&input.vehicle_number, Type::TEXT),
+                (&input.overdue_notify, Type::BOOL),
+                (&notify_only, Type::BOOL),
             ];
             let row = tx.query_typed_opt(sql::UPDATE, &args).await?;
             Ok(row.as_ref().map(schedule))
@@ -410,6 +436,7 @@ mod tests {
             scheduled_at: DateTime::<Utc>::UNIX_EPOCH,
             instruction: instruction.map(str::to_owned),
             vehicle_number: None,
+            overdue_notify: true,
         }
     }
 
@@ -420,5 +447,35 @@ mod tests {
         assert!(!valid_schedule(&input("pre_operation", None)));
         assert!(valid_schedule(&input("post_operation", None)));
         assert!(!valid_schedule(&input("other", Some("x"))));
+    }
+
+    #[test]
+    fn notify_only_is_mark_alone() {
+        let parse = |v: serde_json::Value| serde_json::from_value::<UpdateSchedule>(v).unwrap();
+        assert!(parse(serde_json::json!({ "overdue_notify": false })).notify_only());
+        assert!(!parse(serde_json::json!({})).notify_only());
+        assert!(!parse(serde_json::json!({ "overdue_notify": null })).notify_only());
+        assert!(
+            !parse(serde_json::json!({ "overdue_notify": true, "instruction": "x" })).notify_only()
+        );
+        assert!(
+            !parse(serde_json::json!({ "overdue_notify": true, "vehicle_number": "x" }))
+                .notify_only()
+        );
+        assert!(!parse(
+            serde_json::json!({ "overdue_notify": true, "responsible_manager_name": "x" })
+        )
+        .notify_only());
+        assert!(!parse(
+            serde_json::json!({ "overdue_notify": true, "scheduled_at": "2026-10-28T00:00:00Z" })
+        )
+        .notify_only());
+        // 作成で省いた印は true
+        let c: CreateTenkoSchedule = serde_json::from_value(serde_json::json!({
+            "employee_id": Uuid::nil(), "tenko_type": "post_operation",
+            "responsible_manager_name": "m", "scheduled_at": "2026-10-28T00:00:00Z",
+        }))
+        .unwrap();
+        assert!(c.overdue_notify);
     }
 }

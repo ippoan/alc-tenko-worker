@@ -6,7 +6,8 @@
 //! 「今日」は DB の `CURRENT_DATE` (rust と同じ)。超過の規則は予定超過の通知と同じ ([`crate::overdue::sql::IS_OVERDUE`]):
 //! 予定の時刻 + テナントの分数 (`tenko_settings.overdue_minutes`、行が無ければ 60) を過ぎても点呼が完了していない予定
 //! (未消費、または消費したセッションが completed・cancelled 以外で「中断で終了」もしていない。中断で終了した点呼は
-//! 終わっているので超過に入らない。rust は未消費だけを定数 60 分で見ていた)。
+//! 終わっているので超過に入らない。rust は未消費だけを定数 60 分で見ていた)。予定超過を通知しない予定
+//! (`overdue_notify` が false。migration 266) も超過の一覧に入らない。
 
 use alc_core_wasm::{DeviceDevSlot, TenantId};
 use alc_worker_db::{PgClient, TxOutput};
