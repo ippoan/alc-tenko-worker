@@ -2,7 +2,7 @@
 //!
 //! IT点呼 は運行管理者が判定 (`manager_judgment`) を付けて完了する。判定の付かないまま何日も残ることがあったため、
 //! 毎朝 06:00 (日本時間。worker の Cron Trigger [`CRON`] = 21:00 UTC、本番だけ) に、判定待ちの IT点呼・遠隔点呼 を持つテナントの
-//! notify のグループ「点呼通知」([`crate::mail::NOTICE_GROUP`]) のメンバーへ 1 人 1 通、判定待ちの一覧を送る ([`crate::mail::send_to_group`])。
+//! notify のグループ「IT点呼通知」([`crate::mail::NOTICE_GROUP`]) のメンバーへ 1 人 1 通、判定待ちの一覧を送る ([`crate::mail::send_to_group`])。
 //!
 //! - 判定待ち = 判定が空で、点呼方法が `IT点呼` (status は問わない。管理画面の判定待ちの一覧
 //!   `GET /tenko/sessions?tenko_method=IT点呼&judgment_pending=true` と同じ定義) か、`遠隔点呼` で status が `judgment_pending`
@@ -143,7 +143,7 @@ pub fn compose(list: &[Pending]) -> Option<(String, String)> {
     Some((format!("{NOTICE_SUBJECT_PREFIX}{title}"), body))
 }
 
-/// 1 回のまとめ (Cron から毎朝)。テナントごとに判定待ちを読み、1 件以上あればグループ「点呼通知」へ送る。
+/// 1 回のまとめ (Cron から毎朝)。テナントごとに判定待ちを読み、1 件以上あればグループ「IT点呼通知」へ送る。
 /// DB の失敗は固定の語でログに出し、次へ進む。返すのは (送れた数, 失敗した数) の合計
 pub async fn run(
     pg: Arc<Mutex<PgClient>>,
@@ -223,7 +223,7 @@ mod tests {
         let (subject, body) = compose(&list).unwrap();
         assert_eq!(
             subject,
-            "【点呼通知】IT点呼・遠隔点呼 の判定待ちが 2 件あります"
+            "【IT点呼通知】IT点呼・遠隔点呼 の判定待ちが 2 件あります"
         );
         assert_eq!(
             body,

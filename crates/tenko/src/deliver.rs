@@ -183,7 +183,16 @@ async fn record(
     .await
 }
 
-/// 1 件を送る (設定が無ければ何もしない。失敗は固定の語でログに出し、止めない)
+/// webhook の本文 (payload の一番外の `mail` を外したもの。`mail` はメールを送るかの印で、送り先には渡さない)
+pub fn webhook_payload(payload: &Value) -> Value {
+    let mut p = payload.clone();
+    if let Some(o) = p.as_object_mut() {
+        o.remove("mail");
+    }
+    p
+}
+
+/// 1 件を送る (設定が無ければ何もしない。失敗は固定の語でログに出し、止めない)。本文と配信の記録は [`webhook_payload`]
 pub async fn deliver(
     pg: &futures_util::lock::Mutex<PgClient>,
     sender: &Sender,
@@ -191,6 +200,7 @@ pub async fn deliver(
     tenant_id: Uuid,
     event: Event,
 ) {
+    let event = Event::new(event.event_type, webhook_payload(&event.payload));
     let target = {
         let mut c = pg.lock().await;
         find(&mut c, tenant_id, event.event_type).await
@@ -296,5 +306,15 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[1].1.event_type, "b");
         assert!(o.take().is_empty());
+    }
+
+    #[test]
+    fn webhook_payload_drops_mail_flag() {
+        let p = json!({ "event": "tenko_cancelled", "mail": false, "data": { "mail": false } });
+        assert_eq!(
+            webhook_payload(&p),
+            json!({ "event": "tenko_cancelled", "data": { "mail": false } })
+        );
+        assert_eq!(webhook_payload(&json!("x")), json!("x"));
     }
 }
