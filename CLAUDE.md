@@ -36,6 +36,11 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   `measurement_validity_minutes` とは別。作成で省略 = NULL。更新は来ていなければそのまま・`null` で当日中へ戻す・数で分 (ほかの欄の
   「null は変えない」と違う)。0 以下は 400 `invalid_bp_validity`。使う側 (2 回までの数え・点呼に写す血圧) は alc-measurements-worker。
 - 予定超過の分数: 予定超過の確認 (`overdue.rs`) はテナントの `tenko_settings.overdue_minutes` (行が無ければ 60。`GET`・`PUT /tenko/settings`)。ダッシュボードの超過の一覧も同じ規則 (`overdue::sql::IS_OVERDUE` を共有)。
+- **予定ごとの「予定超過を通知する」印** (`tenko_schedules.overdue_notify`、alc-migrations 266。Refs ippoan/alc-app#676): false の予定は
+  予定超過の通知にも期限超過の一覧にも入らない (`IS_OVERDUE` の先頭)。作成で省けば true、更新で省けば今のまま。**印だけの更新は消費済みでも通す**
+  (ほかの欄を含む更新は今までどおり未消費だけ)。止まった点呼の自動取消は、印が false の予定なら通知を待たない。業務後の予定の初期値の企業設定は
+  `tenko_settings.post_operation_overdue_notify` (NULL = true)・`post_operation_offset_minutes` (NULL = 480、1〜1440)。GET は列のまま (null = 既定)、
+  PUT は 送らない = そのまま・null = NULL・値 = その値。
 - wasm32 で chrono の `Utc::now()` を使わない (時計は `AppState.clock`。Workers は `Date.now()`)。
 - DB は `PgClient::tenant_tx` + `query_typed` 系だけ。名前付き prepared statement 禁止。Row を tx の外へ出さない。
 - **点呼のセッション** (`/api/tenko/sessions*`) は持たない: 点呼の記録の入口の一本化で ippoan/alc-measurements-worker へ移した
@@ -91,7 +96,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
 - **IT点呼の席の運行管理者の交代の記録** (`seat_managers.rs`、`/api/tenko/seat-manager-changes`、alc-migrations 247。追記だけの表):
   POST は**運行管理者席の鍵だけ** (席 = auth-worker が付ける `X-Device-Id`。直前と同じ人なら書かない)、GET は **admin だけ**
   (営業所は読む時点の `tenko_office_devices` で引く)。dev端末の席の行は `dev = true` で残す (dev の軸の RLS は持たない)。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 30・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 4・offices_db 7・overdue_db 4・records_db 10・schedules_db 6・seat_managers_db 3・stale_db 2・views_db 3)
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 32・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 4・offices_db 7・overdue_db 5・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 3・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。

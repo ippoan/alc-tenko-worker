@@ -45,11 +45,14 @@ pub struct TenkoSchedule {
     pub updated_at: DateTime<Utc>,
     /// 自動車登録番号又は車両番号 (予定の車両。migration 204)
     pub vehicle_number: Option<String>,
+    /// 予定超過を通知するか (migration 266)。false の予定は予定超過の通知にも期限超過の一覧にも入らない
+    pub overdue_notify: bool,
 }
 
 pub const SCHEDULE_COLUMNS: &str =
     "id, tenant_id, employee_id, tenko_type, responsible_manager_name, scheduled_at, \
-     instruction, consumed, consumed_by_session_id, overdue_notified_at, created_at, updated_at, vehicle_number";
+     instruction, consumed, consumed_by_session_id, overdue_notified_at, created_at, updated_at, vehicle_number, \
+     overdue_notify";
 
 pub fn schedule(r: &Row) -> TenkoSchedule {
     TenkoSchedule {
@@ -66,6 +69,7 @@ pub fn schedule(r: &Row) -> TenkoSchedule {
         created_at: r.get(10),
         updated_at: r.get(11),
         vehicle_number: r.get(12),
+        overdue_notify: r.get(13),
     }
 }
 
@@ -391,6 +395,13 @@ pub struct CreateTenkoSchedule {
     /// 省略は null
     #[serde(default)]
     pub vehicle_number: Option<String>,
+    /// 予定超過を通知するか。省略は true (migration 266 の列の既定と同じ)
+    #[serde(default = "yes")]
+    pub overdue_notify: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[cfg(test)]

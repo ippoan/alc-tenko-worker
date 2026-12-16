@@ -10,6 +10,8 @@
 //!   「中断で終了」(`interrupt_closed_at`) もしていない (中断中・判定待ち・途中は含む。自動点呼機器の認定要件の予定超過の確認)。
 //!   中断で終了した点呼は終わっているので、超過にも通知にも入らない (既に通知した行の印はそのまま)。本文の `data` にそのセッションの
 //!   `session_id`・`session_status` (未消費は null) を載せる
+//! - 予定ごとの印 `overdue_notify` (migration 266) が false の予定は超過に数えない (通知もしない。期限超過の一覧にも出ない)。
+//!   テナントを拾う関数も同じ印を見る (migration 266 で入れ直し)
 //! - 印を付けた予定ごとに、notify のグループ「点呼の異常」へメール ([`crate::mail::notify`]。宛先はテナントごとに 1 回引く) と、
 //!   W7b の [`crate::deliver::deliver`] (署名・再送・配信の記録。webhook の設定が無ければ何もしない) で送る。送り終えるまで待つ。
 //!   印は送り先の有無にかかわらず付ける (後でグループや webhook を作っても、過去の超過をまとめて送らない)
@@ -58,12 +60,14 @@ pub mod sql {
     pub const SESSION_STATUS: &str = "(SELECT ss.status FROM alc_api.tenko_sessions ss \
          WHERE ss.id = s.consumed_by_session_id AND ss.tenant_id = s.tenant_id)";
 
-    /// 「超過」の条件 (予定の別名は `s`)。予定の時刻 + テナントの分数 (`tenko_settings`、行が無ければ既定) を過ぎ、
+    /// 「超過」の条件 (予定の別名は `s`)。予定超過を通知する印 (`overdue_notify`、migration 266) が立っていて、
+    /// 予定の時刻 + テナントの分数 (`tenko_settings`、行が無ければ既定) を過ぎ、
     /// 未消費か、消費したセッションが `completed`・`cancelled` 以外で「中断で終了」(`interrupt_closed_at`) もしていない。
-    /// 中断で終了した点呼は終わっているので超過にも通知にも入らない。分数は文の中で引く (追加の往復は無い)。
+    /// 中断で終了した点呼は終わっているので超過にも通知にも入らない。印が false の予定も、通知にも一覧にも入らない。
+    /// 分数は文の中で引く (追加の往復は無い)。
     /// 通知 ([`CLAIM`]) とダッシュボードの超過の一覧 ([`crate::dashboard`]) が同じ規則を使うための共有の断片
     pub const IS_OVERDUE: &str = concatcp!(
-        "s.scheduled_at + make_interval(mins => COALESCE( \
+        "s.overdue_notify AND s.scheduled_at + make_interval(mins => COALESCE( \
            (SELECT t.overdue_minutes FROM alc_api.tenko_settings t WHERE t.tenant_id = s.tenant_id), ",
         DEFAULT_OVERDUE_MINUTES,
         ")) < NOW() AND (s.consumed = FALSE OR EXISTS (SELECT 1 FROM alc_api.tenko_sessions ss \

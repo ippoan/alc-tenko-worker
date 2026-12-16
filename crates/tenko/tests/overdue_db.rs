@@ -499,3 +499,69 @@ async fn minutes_are_per_tenant_and_unfinished_sessions_count() {
     }
     assert!(only_mail_skips(&logs));
 }
+
+/// 予定ごとの印 `overdue_notify` (migration 266) が false の予定は超過に数えない: 未消費でも、消費したセッションが途中でも、
+/// 印を付けず送らない。テナントを拾う関数も、印が false の予定しか無いテナントを引かない。印が true に戻れば次の回に送る
+#[tokio::test]
+async fn schedules_without_notify_flag_are_skipped() {
+    let _serial = serial().lock().await;
+    let t = tenant().await;
+    let cfg = config(t, true).await;
+    let emp = employee(t, "印無し 五郎").await;
+    let off = schedule(t, emp, "2 hours", false, false, false).await;
+    let (off_consumed, _) = schedule_with_session(t, emp, "3 hours", "medical_pending").await;
+    let su = admin().await;
+    su.execute(
+        "UPDATE alc_api.tenko_schedules SET overdue_notify = FALSE WHERE id = ANY($1)",
+        &[&vec![off, off_consumed]],
+    )
+    .await
+    .unwrap();
+    let to = mail_to(t).await;
+
+    let mut c = rt_client().await;
+    assert!(!tenko::overdue::tenants(&mut c).await.unwrap().contains(&t));
+    let pg = Arc::new(Mutex::new(c));
+    let http = Arc::new(FakeHttp::default());
+    let mails = Arc::new(FakeMailer::default());
+    let logs: Logs = Arc::default();
+    run(
+        pg.clone(),
+        sender(http.clone()),
+        mailer(&mails),
+        sink(&logs),
+        now_ms(),
+    )
+    .await;
+    assert!(http.sent_for(t).is_empty());
+    assert!(mails.sent_to(&to).is_empty());
+    assert!(!notified(off).await);
+    assert!(!notified(off_consumed).await);
+    assert!(deliveries(cfg).await.is_empty());
+
+    // 印を戻せば超過として送る (1 件だけ戻す)
+    su.execute(
+        "UPDATE alc_api.tenko_schedules SET overdue_notify = TRUE WHERE id = $1",
+        &[&off],
+    )
+    .await
+    .unwrap();
+    assert!(tenko::overdue::tenants(&mut *pg.lock().await)
+        .await
+        .unwrap()
+        .contains(&t));
+    run(
+        pg,
+        sender(http.clone()),
+        mailer(&mails),
+        sink(&logs),
+        now_ms(),
+    )
+    .await;
+    let sent = http.sent_for(t);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["data"]["schedule_id"], json!(off));
+    assert_eq!(mails.sent_to(&to).len(), 1);
+    assert!(!notified(off_consumed).await);
+    assert!(only_mail_skips(&logs));
+}

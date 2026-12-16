@@ -7,8 +7,10 @@
 //! - status が `completed`・`cancelled`・`interrupted`・`judgment_pending` 以外 (中断は「中断で終了」の操作があり、
 //!   IT点呼・遠隔の判定待ちは運行管理者の判定待ち = 毎朝のまとめのメールの対象なので触らない)
 //! - 最後の動きから [`STALE_MINUTES`] 分を過ぎた (セッションを動かす文はどれも `updated_at = NOW()` を書く。trigger は無い)
-//! - 予定超過の通知を握りつぶさない: そのセッションを消費した予定が無いか、在れば通知済み (`overdue_notified_at`)。
-//!   取消にすると予定超過の規則 ([`crate::overdue::sql::IS_OVERDUE`]) が完了に数えるため
+//! - 予定超過の通知を握りつぶさない: そのセッションを消費した予定が無いか、在れば通知済み (`overdue_notified_at`) か
+//!   通知しない予定 (`overdue_notify` が false。migration 266)。取消にすると予定超過の規則
+//!   ([`crate::overdue::sql::IS_OVERDUE`]) が完了に数えるため。通知しない予定は通知を待つと永久に取消されないので待たない
+//!   (関数 `list_tenko_stale_tenants(int)` も 266 で同じ条件に入れ直す)
 //!
 //! 書く列は測定の口 (alc-measurements-worker) の取消と同じ (`status`・`cancel_reason`・`completed_at`・`updated_at`)。
 //! `completed_at` を入れるので、ダッシュボードの「本日キャンセル」に数えられる。
@@ -46,7 +48,7 @@ pub mod sql {
            AND s.updated_at < NOW() - make_interval(mins => $2) \
            AND NOT EXISTS (SELECT 1 FROM alc_api.tenko_schedules sc \
                WHERE sc.tenant_id = s.tenant_id AND sc.consumed_by_session_id = s.id \
-                 AND sc.overdue_notified_at IS NULL)";
+                 AND sc.overdue_notified_at IS NULL AND sc.overdue_notify)";
 }
 
 /// 止まった点呼を持つテナント

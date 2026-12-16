@@ -43,15 +43,20 @@ async fn stale(t: Uuid, emp: Uuid, status: &str, is_dev: bool, ago: &str) -> Uui
 
 /// そのセッションを消費した予定 (予定の時刻は 3 時間前)。`notified` は予定超過の通知済みの印
 async fn consumed_by(t: Uuid, emp: Uuid, session: Uuid, notified: bool) {
+    consumed_by_flag(t, emp, session, notified, true).await;
+}
+
+/// 同上。`notify` は予定超過を通知する印 (migration 266)
+async fn consumed_by_flag(t: Uuid, emp: Uuid, session: Uuid, notified: bool, notify: bool) {
     admin()
         .await
         .execute(
             "INSERT INTO alc_api.tenko_schedules \
              (tenant_id, employee_id, tenko_type, responsible_manager_name, scheduled_at, consumed, \
-              consumed_by_session_id, overdue_notified_at) \
+              consumed_by_session_id, overdue_notified_at, overdue_notify) \
              VALUES ($1, $2, 'post_operation', 'm', now() - interval '3 hours', TRUE, $3, \
-                     CASE WHEN $4 THEN now() END)",
-            &[&t, &emp, &session, &notified],
+                     CASE WHEN $4 THEN now() END, $5)",
+            &[&t, &emp, &session, &notified, &notify],
         )
         .await
         .unwrap();
@@ -164,4 +169,22 @@ async fn db_failures_are_logged() {
         assert!(!l.contains(&t.to_string()), "{l}");
     }
     assert_eq!(state(old).await, kept("identity_verified"));
+}
+
+/// 予定超過を通知しない予定 (`overdue_notify` が false。migration 266) を消費して止まった点呼は、通知を待たずに取消す
+/// (通知されないので待つと永久に残る)。テナントを拾う関数も同じ条件 (このテナントの止まった点呼はその 1 件だけ)
+#[tokio::test]
+async fn stale_session_of_unnotified_schedule_is_cancelled() {
+    let _serial = serial().lock().await;
+    let t = tenant().await;
+    let emp = employee(t, "印無し 五郎").await;
+    let off = stale(t, emp, "medical_pending", false, "2 hours").await;
+    consumed_by_flag(t, emp, off, false, false).await;
+
+    let mut pg = rt_client().await;
+    assert!(tenants(&mut pg).await.unwrap().contains(&t));
+    let logs: Logs = Arc::default();
+    assert!(run(Arc::new(Mutex::new(pg)), sink(&logs)).await >= 1);
+    assert_eq!(state(off).await, cancelled());
+    assert!(logs.lock().unwrap().is_empty());
 }
