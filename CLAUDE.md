@@ -51,7 +51,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
 - **予定超過の確認** (`overdue.rs`、W7c): `src/lib.rs` の `scheduled` (wrangler.toml の `[triggers]` = 毎時 0 分、**本番だけ**。triggers は env に
   継承されるので env.staging / env.local は `crons = []`、check-exposure.sh が検査) から `overdue::run`。未通知の超過した予定を持つテナントを
   SECURITY DEFINER の関数で引き、**通知済みの印を先に付ける UPDATE** (`sql::CLAIM`) が返した予定だけを `deliver` で送る (2 つの実行が
-  重なっても 1 回だけ。rust は読む → 印 → 送るで重なると 2 回送りえた)。超過 = 時刻 + テナントの分数 を過ぎても点呼が完了していない (未消費、または消費したセッションが completed・cancelled 以外)。分数は CLAIM の中で引く。dev の軸は立てない。
+  重なっても 1 回だけ。rust は読む → 印 → 送るで重なると 2 回送りえた)。超過 = 時刻 + テナントの分数 を過ぎても点呼が完了していない (未消費、または消費したセッションが completed・cancelled 以外で「中断で終了」(`interrupt_closed_at`) もしていない。中断で終了した点呼は終わっているので超過にも通知にも入らない)。分数は CLAIM の中で引く。dev の軸は立てない。
 - **点呼のメールの宛先は種類で 2 つのグループ** (`mail::route`、Refs ippoan/alc-app#676): IT点呼・遠隔点呼 の着信と判定
   (`mail::NOTICE_KINDS`) と毎朝の判定待ちのまとめは **「点呼通知」** (件名「【点呼通知】」。テナントには空で始まり、宛先を入れるまで
   誰にも届かない)、ほかは「点呼の異常」。どちらもグループが無いテナントには送らない。

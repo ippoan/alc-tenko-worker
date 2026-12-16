@@ -730,6 +730,24 @@ async fn dashboard_overdue_follows_tenant_minutes_and_unfinished_sessions() {
     let interrupted = add(t, e, "3 hours", Some(s_int)).await;
     let s_done = session(t, e, "自動点呼", "completed", false, None).await;
     add(t, e, "4 hours", Some(s_done)).await;
+    // 消費済み: 中断で終了 (`interrupt_closed_at`) は終わっているので超過でない
+    let s_closed = session(t, e, "自動点呼", "interrupted", false, None).await;
+    su.execute(
+        "UPDATE alc_api.tenko_sessions SET interrupt_closed_at = now() WHERE id = $1",
+        &[&s_closed],
+    )
+    .await
+    .unwrap();
+    add(t, e, "5 hours", Some(s_closed)).await;
+    // 子の点呼で続けた親 (`parent_session_id` でこの行を指す子がいる) は中断中に数えない
+    let s_parent = session(t, e, "自動点呼", "interrupted", false, None).await;
+    let s_child = session(t, e, "自動点呼", "completed", false, None).await;
+    su.execute(
+        "UPDATE alc_api.tenko_sessions SET parent_session_id = $1 WHERE id = $2",
+        &[&s_parent, &s_child],
+    )
+    .await
+    .unwrap();
     // 10 分の設定のテナント: 20 分前は超過
     su.execute(
         "INSERT INTO alc_api.tenko_settings (tenant_id, overdue_minutes) VALUES ($1, 10)",
@@ -750,8 +768,10 @@ async fn dashboard_overdue_follows_tenant_minutes_and_unfinished_sessions() {
     let v = call(&app, "GET", "/api/tenko/dashboard", Some(t), None)
         .await
         .json();
-    // 古い順 (中断中の 3 時間前 → 2 時間前)
+    // 古い順 (中断中の 3 時間前 → 2 時間前)。中断で終了の 5 時間前は入らない
     assert_eq!(ids(&v), vec![interrupted.to_string(), late.to_string()]);
+    // 中断中は s_int だけ (中断で終了・子で続けた親は数えない)
+    assert_eq!(v["interrupted_sessions"], json!(1));
     let v = call(&app, "GET", "/api/tenko/dashboard", Some(short), None)
         .await
         .json();

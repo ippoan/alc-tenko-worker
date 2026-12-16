@@ -9,8 +9,8 @@ use futures_util::future::BoxFuture;
 use futures_util::lock::Mutex;
 use serde_json::{json, Value};
 use support::{
-    admin, broken_client, client_as, employee, notify_group, notify_member, rt_client, tenant,
-    FakeMailer, READ_ONLY_ROLE,
+    admin, broken_client, client_as, employee, notify_group, notify_member, rt_client, session,
+    tenant, FakeMailer, READ_ONLY_ROLE,
 };
 use tenko::deliver::{HttpResult, Sender, Sleeper, WebhookHttp};
 use tenko::mail::{SharedMailer, GROUP};
@@ -200,6 +200,27 @@ async fn overdue_schedules_are_claimed_and_sent_once() {
     let other = schedule(no_config, e2, "2 hours", false, false, false).await;
     let e3 = employee(disabled, "無効 設定").await;
     let off = schedule(disabled, e3, "2 hours", false, false, false).await;
+    // 消費済みの予定: 中断で終了 (`interrupt_closed_at`) した点呼は終わっているので超過でない (通知しない)。
+    // 中断中の点呼は超過 (送り先の無いテナント disabled に置き、印だけを見る)
+    let su = admin().await;
+    let s_closed = session(t, emp, "自動点呼", "interrupted", false, None).await;
+    su.execute(
+        "UPDATE alc_api.tenko_sessions SET interrupt_closed_at = now() WHERE id = $1",
+        &[&s_closed],
+    )
+    .await
+    .unwrap();
+    let closed = schedule(t, emp, "2 hours", true, false, false).await;
+    let s_open = session(disabled, e3, "自動点呼", "interrupted", false, None).await;
+    let open = schedule(disabled, e3, "2 hours", true, false, false).await;
+    for (sch, ses) in [(closed, s_closed), (open, s_open)] {
+        su.execute(
+            "UPDATE alc_api.tenko_schedules SET consumed_by_session_id = $2 WHERE id = $1",
+            &[&sch, &ses],
+        )
+        .await
+        .unwrap();
+    }
     let to_t = mail_to(t).await;
     let to_no_config = mail_to(no_config).await;
 
@@ -233,10 +254,10 @@ async fn overdue_schedules_are_claimed_and_sent_once() {
     let minutes = p["data"]["minutes_overdue"].as_i64().unwrap();
     assert!((119..=121).contains(&minutes), "{minutes}");
     assert!(notified(late).await);
-    for id in [soon, done, dev] {
+    for id in [soon, done, dev, closed] {
         assert!(!notified(id).await);
     }
-    for id in [already, other, off] {
+    for id in [already, other, off, open] {
         assert!(notified(id).await);
     }
     assert_eq!(deliveries(cfg).await, vec![(1, true)]);

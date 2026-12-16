@@ -6,8 +6,9 @@
 //!   Refs ippoan/alc-app#676。rust は送り先の設定が在るテナントだけを `list_tenko_overdue_webhook_configs()` で引いていた)
 //! - テナントごとに、未通知で、予定の時刻から **そのテナントの分数** (`tenko_settings.overdue_minutes`。行が無ければ
 //!   [`DEFAULT_OVERDUE_MINUTES`]) を過ぎても点呼が完了していない予定に **通知済みの印を先に付け** ([`sql::CLAIM`])、
-//!   印を付けられた行だけを送る。「完了していない」= 未消費、または消費したセッションの status が `completed`・`cancelled` 以外
-//!   (中断・判定待ち・途中も含む。自動点呼機器の認定要件の予定超過の確認)。本文の `data` にそのセッションの
+//!   印を付けられた行だけを送る。「完了していない」= 未消費、または消費したセッションの status が `completed`・`cancelled` 以外で
+//!   「中断で終了」(`interrupt_closed_at`) もしていない (中断中・判定待ち・途中は含む。自動点呼機器の認定要件の予定超過の確認)。
+//!   中断で終了した点呼は終わっているので、超過にも通知にも入らない (既に通知した行の印はそのまま)。本文の `data` にそのセッションの
 //!   `session_id`・`session_status` (未消費は null) を載せる
 //! - 印を付けた予定ごとに、notify のグループ「点呼の異常」へメール ([`crate::mail::notify`]。宛先はテナントごとに 1 回引く) と、
 //!   W7b の [`crate::deliver::deliver`] (署名・再送・配信の記録。webhook の設定が無ければ何もしない) で送る。送り終えるまで待つ。
@@ -50,23 +51,24 @@ pub mod sql {
     use const_format::concatcp;
 
     /// 未通知の超過した予定を持つテナント (全テナントの横断。SECURITY DEFINER の関数、migration 212。
-    /// 条件は [`IS_OVERDUE`] と同じ。webhook の設定の有無は見ない)
+    /// [`IS_OVERDUE`] より広めに拾う 1 段目で、絞り込みは [`CLAIM`] がする。webhook の設定の有無は見ない)
     pub const LIST_TENANTS: &str = "SELECT t FROM alc_api.list_tenko_overdue_tenants() AS t";
 
-    /// 予定を消費したセッションの status (消費していなければ NULL)。予定の別名は `s`
+    /// 予定を消費したセッションの status (消費していなければ NULL)。予定の別名は `s`。[`CLAIM`] の戻り値用
     pub const SESSION_STATUS: &str = "(SELECT ss.status FROM alc_api.tenko_sessions ss \
          WHERE ss.id = s.consumed_by_session_id AND ss.tenant_id = s.tenant_id)";
 
     /// 「超過」の条件 (予定の別名は `s`)。予定の時刻 + テナントの分数 (`tenko_settings`、行が無ければ既定) を過ぎ、
-    /// 未消費か、消費したセッションが `completed`・`cancelled` 以外。分数は文の中で引く (追加の往復は無い)。
+    /// 未消費か、消費したセッションが `completed`・`cancelled` 以外で「中断で終了」(`interrupt_closed_at`) もしていない。
+    /// 中断で終了した点呼は終わっているので超過にも通知にも入らない。分数は文の中で引く (追加の往復は無い)。
     /// 通知 ([`CLAIM`]) とダッシュボードの超過の一覧 ([`crate::dashboard`]) が同じ規則を使うための共有の断片
     pub const IS_OVERDUE: &str = concatcp!(
         "s.scheduled_at + make_interval(mins => COALESCE( \
            (SELECT t.overdue_minutes FROM alc_api.tenko_settings t WHERE t.tenant_id = s.tenant_id), ",
         DEFAULT_OVERDUE_MINUTES,
-        ")) < NOW() AND (s.consumed = FALSE OR COALESCE(",
-        SESSION_STATUS,
-        " NOT IN ('completed', 'cancelled'), FALSE))"
+        ")) < NOW() AND (s.consumed = FALSE OR EXISTS (SELECT 1 FROM alc_api.tenko_sessions ss \
+           WHERE ss.id = s.consumed_by_session_id AND ss.tenant_id = s.tenant_id \
+             AND ss.status NOT IN ('completed', 'cancelled') AND ss.interrupt_closed_at IS NULL))"
     );
 
     /// 超過 ([`IS_OVERDUE`]) の予定に通知済みの印を付け、付けた行を返す (印を先に付ける。重なって動いても 1 回だけ取れる)。
