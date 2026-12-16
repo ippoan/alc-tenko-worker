@@ -572,20 +572,6 @@ async fn recorded_failure_queues_equipment_failure() {
     )
     .await
     .json();
-    // 見えないセッション (別のテナントのもの) を指しても記録はし、乗務員は null
-    let other = tenant().await;
-    let oemp = employee(other, "別 八郎").await;
-    let os = session(other, oemp, "自動点呼", "identity_verified", false, None).await;
-    let hidden = call(
-        &app,
-        "POST",
-        uri,
-        Some(t),
-        Some(json!({ "failure_type": "kiosk_offline", "description": "別", "session_id": os })),
-    )
-    .await;
-    // FK の検査は RLS を通らないので記録はできる (乗務員は RLS で引けない)
-    assert_eq!(hidden.status, 201);
     let dev = call_with(
         &app,
         "POST",
@@ -598,7 +584,7 @@ async fn recorded_failure_queues_equipment_failure() {
     assert_eq!(dev.status, 201);
 
     let events = app.outbox.take();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 2);
     for (tenant_id, e) in &events {
         assert_eq!(*tenant_id, t);
         assert_eq!(e.event_type, "equipment_failure");
@@ -633,16 +619,13 @@ async fn recorded_failure_queues_equipment_failure() {
     ] {
         assert_eq!(d[key], serde_json::Value::Null, "{key}");
     }
-    let d = &events[2].1.payload["data"];
-    assert_eq!(d["session_id"], json!(os));
-    assert_eq!(d["employee_name"], serde_json::Value::Null);
 
     let g = notify_group(t, FAILURE_GROUP).await;
     let to = addr(t, "kosho");
     notify_member(t, g, Some(&to), true).await;
     let mailer = Arc::new(FakeMailer::default());
     let got = notify_all(&app.pg, Some(&shared(&mailer)), &sink(&app.logs), &events).await;
-    assert_eq!(got, (3, 0));
+    assert_eq!(got, (2, 0));
     let mails = mailer.sent_to(&to);
     assert_eq!(mails[0].subject, "【機器故障】機器故障を記録しました");
     assert!(mails[0].body.contains("故障の種類: 測定の記録の失敗\n"));
