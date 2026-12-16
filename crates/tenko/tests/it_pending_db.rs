@@ -54,7 +54,7 @@ async fn pending_it_tenko_is_mailed_once_per_tenant() {
     let (a, b) = (addr(t, "a"), addr(t, "b"));
     notify_member(t, g, Some(&a), true).await;
     notify_member(t, g, Some(&b), true).await;
-    // グループ「点呼の異常」の宛先には送らない (知らせは「点呼通知」だけ)
+    // グループ「点呼の異常」の宛先には送らない (知らせは「IT点呼通知」だけ)
     let anomaly = notify_group(t, GROUP).await;
     notify_member(t, anomaly, Some(&addr(t, "anomaly")), true).await;
     let emp = employee(t, "判定 待子").await;
@@ -112,7 +112,7 @@ async fn pending_it_tenko_is_mailed_once_per_tenant() {
         assert_eq!(mails.len(), 1);
         assert_eq!(
             mails[0].subject,
-            "【点呼通知】IT点呼・遠隔点呼 の判定待ちが 3 件あります"
+            "【IT点呼通知】IT点呼・遠隔点呼 の判定待ちが 3 件あります"
         );
         assert_eq!(
             mails[0].body,
@@ -248,7 +248,7 @@ async fn fired_it_tenko_pending_is_mailed_not_webhooked() {
     );
     let dev = call_with(&app, "POST", uri, Some(t), &[("X-Device-Dev", "1")], body).await;
     assert_eq!(dev.status, 202);
-    // 遠隔点呼 の着信と判定も「点呼通知」へメールだけ
+    // 遠隔点呼 の着信と判定も「IT点呼通知」へメールだけ
     for (event_type, data) in [
         (
             "remote_tenko_pending",
@@ -275,7 +275,7 @@ async fn fired_it_tenko_pending_is_mailed_not_webhooked() {
     let mails = mailer.sent_to(&a);
     assert_eq!(
         mails[0].subject,
-        "【点呼通知】IT点呼 の着信がありました (運行管理者の判定待ち)"
+        "【IT点呼通知】IT点呼 の着信がありました (運行管理者の判定待ち)"
     );
     assert!(mails[0].body.contains("乗務員: 着信 四郎\n"));
     assert!(mails[0]
@@ -284,9 +284,12 @@ async fn fired_it_tenko_pending_is_mailed_not_webhooked() {
     assert!(mails[0].body.contains("拠点: 第一営業所\n"));
     assert_eq!(
         mails[1].subject,
-        "【点呼通知】遠隔点呼 の着信がありました (運行管理者の判定待ち)"
+        "【IT点呼通知】遠隔点呼 の着信がありました (運行管理者の判定待ち)"
     );
-    assert_eq!(mails[2].subject, "【点呼通知】遠隔点呼 の判定: 従事できる");
+    assert_eq!(
+        mails[2].subject,
+        "【IT点呼通知】遠隔点呼 の判定: 従事できる"
+    );
 
     // webhook は送らない: 切れた接続を渡しても設定を引きに行かない (ログが出ない)・HTTP も呼ばない
     let http = Arc::new(FakeHttp::default());

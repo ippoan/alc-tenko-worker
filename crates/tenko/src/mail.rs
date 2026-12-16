@@ -4,7 +4,7 @@
 //! アルコール検知メール (`crates/measurements/src/alert.rs`)。宛先は notify の既存の表 (`notify_groups`・
 //! `notify_recipient_groups`・`notify_recipients`) から引き、専用の表は作らない。
 //!
-//! 送る種類は 7 つ ([`compose`] が件名・本文を組めるもの。ほかの種類は送らない):
+//! 送る種類は 11 ([`compose`] が件名・本文を組めるもの。ほかの種類は送らない):
 //! - `tenko_interrupted` (中断)・`inspection_ng` (日常点検の NG) — 測定の口が [`crate::fire`] に渡し、口が
 //!   tenant の一致と dev端末の除外を通して [`crate::deliver::Outbox`] に積んだ控え。worker が応答の後に
 //!   [`notify_all`] で送る (webhook の送信と同じ控え。dev端末の要求・テナントの違う payload は積まれないので送らない)
@@ -17,9 +17,17 @@
 //!   「安全な運転ができないおそれ → 直ちに運行管理者へ通知」) — 測定の口が切り替えたときに [`crate::fire`] へ渡す。
 //!   **メールだけ** ([`MAIL_ONLY`]。webhook の種類には無い)
 //!
-//! 宛先のグループは種類で分ける ([`route`]): IT点呼・遠隔点呼 の着信と判定 ([`NOTICE_KINDS`]) は知らせなので
-//! **「点呼通知」** ([`NOTICE_GROUP`]、件名は「【点呼通知】」)、ほかの 4 つは「点呼の異常」。毎朝の判定待ちのまとめ
-//! ([`crate::it_pending`]) も「点呼通知」へ [`send_to_group`] で送る。どちらのグループもテナントに無ければ送らない。
+//! - `tenko_completed` (点呼の完了。全区分)・`tenko_cancelled` (取消)・`safety_judgment_fail` (安全運転の判定の不合格)・
+//!   `equipment_failure` (機器故障) — 測定の口が [`crate::fire`] へ渡すもの、止まった点呼の自動取消 ([`crate::stale::run`]) と
+//!   管理画面からの故障の記録 ([`crate::failures`]) が積むもの。webhook も送る
+//!
+//! 同じ出来事でメールを 1 通にするため、payload の一番外の `mail` が false の控えはメールを送らない ([`mail_wanted`]。
+//! webhook は送り、本文からその鍵を外す = [`crate::deliver::webhook_payload`])。
+//!
+//! 宛先のグループは種類で分ける ([`route`]。[`notify`] は [`GROUPS`] の 4 つを順に回る): IT点呼・遠隔点呼 の着信と判定
+//! ([`NOTICE_KINDS`]) は **「IT点呼通知」** ([`NOTICE_GROUP`]、件名は「【IT点呼通知】」)、点呼の完了は「通常点呼通知」、
+//! 機器故障は「機器故障」、ほか (取消・安全運転の判定の不合格を含む) は「点呼の異常」。毎朝の判定待ちのまとめ
+//! ([`crate::it_pending`]) も「IT点呼通知」へ [`send_to_group`] で送る。どのグループもテナントに無ければ送らない。
 //!
 //! 送るのは [`Mailer`] (worker では Cloudflare の `send_email` の binding、テストでは偽物)。無ければ (`None`) 送らない。
 //! 失敗はログ 1 行だけで、リトライしない。**ログは固定の語だけ** (メールアドレス・tenant_id・氏名を出さない)。
@@ -44,12 +52,32 @@ pub const GROUP: &str = "点呼の異常";
 /// 件名の接頭辞
 pub const SUBJECT_PREFIX: &str = "【点呼の異常】";
 
-/// 知らせ (異常ではないもの = IT点呼 の着信と判定待ちのまとめ) の宛先のグループの名前。テナントごとに notify の画面で作る
-/// (空で始まる。宛先を入れるまで誰にも届かない)
-pub const NOTICE_GROUP: &str = "点呼通知";
+/// IT点呼・遠隔点呼 の知らせ (異常ではないもの = 着信・判定と判定待ちのまとめ) の宛先のグループの名前。テナントごとに
+/// notify の画面で作る (空で始まる。宛先を入れるまで誰にも届かない)
+pub const NOTICE_GROUP: &str = "IT点呼通知";
 
-/// 知らせの件名の接頭辞
-pub const NOTICE_SUBJECT_PREFIX: &str = "【点呼通知】";
+/// IT点呼・遠隔点呼 の知らせの件名の接頭辞
+pub const NOTICE_SUBJECT_PREFIX: &str = "【IT点呼通知】";
+
+/// 点呼の完了 (全区分) の宛先のグループの名前
+pub const NORMAL_GROUP: &str = "通常点呼通知";
+
+/// 点呼の完了の件名の接頭辞
+pub const NORMAL_SUBJECT_PREFIX: &str = "【通常点呼通知】";
+
+/// 機器故障の宛先のグループの名前
+pub const FAILURE_GROUP: &str = "機器故障";
+
+/// 機器故障の件名の接頭辞
+pub const FAILURE_SUBJECT_PREFIX: &str = "【機器故障】";
+
+/// 宛先のグループと件名の接頭辞の全部 ([`notify`] はこの順で送る)
+pub const GROUPS: [(&str, &str); 4] = [
+    (GROUP, SUBJECT_PREFIX),
+    (NOTICE_GROUP, NOTICE_SUBJECT_PREFIX),
+    (NORMAL_GROUP, NORMAL_SUBJECT_PREFIX),
+    (FAILURE_GROUP, FAILURE_SUBJECT_PREFIX),
+];
 
 /// 値が引けないときの表示
 pub const UNKNOWN: &str = "不明";
@@ -66,6 +94,18 @@ pub const REMOTE_TENKO_PENDING: &str = "remote_tenko_pending";
 /// IT点呼・遠隔点呼 の運行管理者の判定 (OK でも NG でも) の種類
 pub const TENKO_JUDGED: &str = "tenko_judged";
 
+/// 点呼の完了 (自動・遠隔・IT・通常の全区分) の種類
+pub const TENKO_COMPLETED: &str = "tenko_completed";
+
+/// 点呼の取消 (乗務員・運行管理者の取消、アルコール検知・日常点検の NG による中止、止まった点呼の自動取消) の種類
+pub const TENKO_CANCELLED: &str = "tenko_cancelled";
+
+/// 安全運転の判定 (体温・血圧・自己申告) の不合格の種類
+pub const SAFETY_JUDGMENT_FAIL: &str = "safety_judgment_fail";
+
+/// 機器故障の記録 (キオスクからの自動の記録・管理画面からの手動の記録) の種類
+pub const EQUIPMENT_FAILURE: &str = "equipment_failure";
+
 /// メールだけで知らせる種類 (webhook の設定の種類 (`webhook_configs.event_type` の CHECK) に無いので、webhook の送信
 /// ([`crate::deliver::deliver_all`]) は飛ばす)
 pub const MAIL_ONLY: [&str; 4] = [
@@ -75,7 +115,7 @@ pub const MAIL_ONLY: [&str; 4] = [
     TENKO_JUDGED,
 ];
 
-/// 「点呼通知」へ送る種類 (知らせ。ほかは「点呼の異常」)
+/// 「IT点呼通知」へ送る種類 (IT点呼・遠隔点呼 の知らせ)
 pub const NOTICE_KINDS: [&str; 3] = [IT_TENKO_PENDING, REMOTE_TENKO_PENDING, TENKO_JUDGED];
 
 /// 遠隔点呼への切り替えのメールに載せる値 (表示, 測った値の鍵, 平時の値の鍵, 単位)。この順で並べる
@@ -85,13 +125,24 @@ pub const ESCALATED_VALUES: [(&str, &str, &str, &str); 3] = [
     ("体温", "temperature", "baseline_temperature", " ℃"),
 ];
 
-/// 種類ごとの (宛先のグループ, 件名の接頭辞)。[`NOTICE_KINDS`] は「点呼通知」、ほかは「点呼の異常」
+/// 種類ごとの (宛先のグループ, 件名の接頭辞)。点呼の完了は「通常点呼通知」、機器故障は「機器故障」、
+/// [`NOTICE_KINDS`] は「IT点呼通知」、ほか (取消・安全運転の判定の不合格を含む) は「点呼の異常」
 pub fn route(kind: &str) -> (&'static str, &'static str) {
-    if NOTICE_KINDS.contains(&kind) {
+    if kind == TENKO_COMPLETED {
+        (NORMAL_GROUP, NORMAL_SUBJECT_PREFIX)
+    } else if kind == EQUIPMENT_FAILURE {
+        (FAILURE_GROUP, FAILURE_SUBJECT_PREFIX)
+    } else if NOTICE_KINDS.contains(&kind) {
         (NOTICE_GROUP, NOTICE_SUBJECT_PREFIX)
     } else {
         (GROUP, SUBJECT_PREFIX)
     }
+}
+
+/// payload の一番外の `mail` が false の控えはメールを送らない (同じ出来事のメールは別の種類で 1 通だけ送るため。
+/// webhook は送る)。鍵が無い・false 以外なら送る
+pub fn mail_wanted(event: &Event) -> bool {
+    event.payload.get("mail") != Some(&Value::Bool(false))
 }
 
 /// 送信の段の失敗。持つのは段の名前だけ (宛先・本文・ランタイムのエラー文を持たない)
@@ -135,7 +186,7 @@ pub struct Recipients {
 
 impl TxOutput for Recipients {}
 
-/// グループ (`group`。[`GROUP`] か [`NOTICE_GROUP`]) の使える宛先を、短い tenant_tx 1 回で引く (dev の軸は持たない表)
+/// グループ (`group`。[`GROUPS`] のどれか) の使える宛先を、短い tenant_tx 1 回で引く (dev の軸は持たない表)
 pub async fn recipients(
     pg: &mut PgClient,
     tenant_id: Uuid,
@@ -227,6 +278,34 @@ fn failed_item(item: &str) -> String {
     }
 }
 
+/// 安全の判定で外れた項目の表示の並び (`data` の `failed_items`。無ければ空)
+fn failed_items(data: &Value) -> Vec<String> {
+    data.get("failed_items")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(failed_item)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 機器故障の種類の表示 ([`crate::failures::FAILURE_TYPES`] の語。ほかは値そのもの、無ければ [`UNKNOWN`])
+fn failure_type_label(value: Option<&str>) -> String {
+    match value {
+        Some("face_recognition_error") => "顔認証のエラー".to_owned(),
+        Some("measurement_recording_failed") => "測定の記録の失敗".to_owned(),
+        Some("kiosk_offline") => "キオスクのオフライン".to_owned(),
+        Some("database_sync_error") => "データベースの同期のエラー".to_owned(),
+        Some("webhook_delivery_failed") => "Webhook の送信の失敗".to_owned(),
+        Some("session_state_error") => "点呼のセッションの状態のエラー".to_owned(),
+        Some("photo_storage_error") => "写真の保存のエラー".to_owned(),
+        Some("manual_report") => "手動の報告".to_owned(),
+        other => or_unknown(other),
+    }
+}
+
 /// 運行管理者の判定の表示 (`ok` = 従事できる / `ng` = 従事できない。ほかは値そのもの、無ければ [`UNKNOWN`])
 fn judgment_label(value: Option<&str>) -> String {
     match value {
@@ -269,16 +348,7 @@ pub fn compose(event: &Event) -> Option<(String, String)> {
             if let Some(reason) = text(data, "reason") {
                 lines.push(format!("理由: {}", one_line(reason)));
             }
-            let failed: Vec<String> = data
-                .get("failed_items")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(failed_item)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let failed = failed_items(data);
             if !failed.is_empty() {
                 lines.push(format!("安全の判定で外れた項目: {}", failed.join("、")));
             }
@@ -392,6 +462,62 @@ pub fn compose(event: &Event) -> Option<(String, String)> {
             }
             "遠隔点呼に切り替えました".to_owned()
         }
+        TENKO_COMPLETED => {
+            lines.push(format!("乗務員: {name}"));
+            lines.push(format!("点呼の種類: {}", tenko_type(data)));
+            if let Some(m) = text(data, "tenko_method") {
+                lines.push(format!("点呼の方法: {}", one_line(m)));
+            }
+            lines.push(format!(
+                "完了: {} (日本時間)",
+                jst(text(data, "completed_at").or_else(|| text(p, "timestamp")))
+            ));
+            "点呼が完了しました".to_owned()
+        }
+        TENKO_CANCELLED => {
+            lines.push(format!("乗務員: {name}"));
+            lines.push(format!("点呼の種類: {}", tenko_type(data)));
+            lines.push(format!(
+                "日時: {} (日本時間)",
+                jst(p.get("timestamp").and_then(Value::as_str))
+            ));
+            if let Some(reason) = text(data, "cancel_reason") {
+                lines.push(format!("取消の理由: {}", one_line(reason)));
+            }
+            "点呼が取り消されました".to_owned()
+        }
+        SAFETY_JUDGMENT_FAIL => {
+            lines.push(format!("乗務員: {name}"));
+            lines.push(format!("点呼の種類: {}", tenko_type(data)));
+            lines.push(format!(
+                "日時: {} (日本時間)",
+                jst(p.get("timestamp").and_then(Value::as_str))
+            ));
+            let failed = failed_items(data);
+            if !failed.is_empty() {
+                lines.push(format!("外れた項目: {}", failed.join("、")));
+            }
+            "安全運転の判定が不合格になりました".to_owned()
+        }
+        EQUIPMENT_FAILURE => {
+            lines.push(format!(
+                "故障の種類: {}",
+                failure_type_label(text(data, "failure_type"))
+            ));
+            lines.push(format!("内容: {}", or_unknown(text(data, "description"))));
+            if let Some(device) = text(data, "device_name") {
+                lines.push(format!("機器: {}", one_line(device)));
+            }
+            lines.push(format!(
+                "検出: {} (日本時間)",
+                jst(text(data, "detected_at").or_else(|| text(p, "timestamp")))
+            ));
+            // 点呼に結び付く故障だけ乗務員を載せる (結び付かなければ名前は null)
+            if let Some(driver) = text(data, "employee_name") {
+                lines.push(format!("乗務員: {}", one_line(driver)));
+            }
+            "機器故障を記録しました".to_owned()
+        }
         _ => return None,
     };
     if let Some(manager) = text(data, "responsible_manager_name") {
@@ -413,10 +539,10 @@ pub async fn notify(
     events: &[Event],
 ) -> (usize, usize) {
     let (mut sent, mut failed) = (0, 0);
-    for group in [GROUP, NOTICE_GROUP] {
+    for (group, _) in GROUPS {
         let mails: Vec<(String, String)> = events
             .iter()
-            .filter(|e| route(e.event_type).0 == group)
+            .filter(|e| mail_wanted(e) && route(e.event_type).0 == group)
             .filter_map(compose)
             .collect();
         let (s, f) = send_to_group(pg, mailer, log, tenant_id, group, &mails).await;
@@ -660,7 +786,7 @@ mod tests {
         let (subject, body) = compose(&e).unwrap();
         assert_eq!(
             subject,
-            "【点呼通知】IT点呼 の着信がありました (運行管理者の判定待ち)"
+            "【IT点呼通知】IT点呼 の着信がありました (運行管理者の判定待ち)"
         );
         assert_eq!(
             body,
@@ -766,7 +892,7 @@ mod tests {
         let (subject, body) = compose(&e).unwrap();
         assert_eq!(
             subject,
-            "【点呼通知】遠隔点呼 の着信がありました (運行管理者の判定待ち)"
+            "【IT点呼通知】遠隔点呼 の着信がありました (運行管理者の判定待ち)"
         );
         assert_eq!(
             body,
@@ -802,7 +928,7 @@ mod tests {
             }),
         );
         let (subject, body) = compose(&e).unwrap();
-        assert_eq!(subject, "【点呼通知】IT点呼 の判定: 従事できない");
+        assert_eq!(subject, "【IT点呼通知】IT点呼 の判定: 従事できない");
         assert_eq!(
             body,
             "IT点呼 の判定: 従事できない。\n\n\
@@ -835,7 +961,7 @@ mod tests {
             }),
         );
         let (subject, body) = compose(&e).unwrap();
-        assert_eq!(subject, "【点呼通知】遠隔点呼 の判定: 従事できる");
+        assert_eq!(subject, "【IT点呼通知】遠隔点呼 の判定: 従事できる");
         assert_eq!(
             body,
             "遠隔点呼 の判定: 従事できる。\n\n\
@@ -853,7 +979,7 @@ mod tests {
             json!({ "data": { "judgment_method": "it" } }),
         );
         let (subject, body) = compose(&e).unwrap();
-        assert_eq!(subject, "【点呼通知】点呼 の判定: 不明");
+        assert_eq!(subject, "【IT点呼通知】点呼 の判定: 不明");
         assert!(body.contains("確認の方法: IT点呼\n"));
         assert!(!body.contains("点呼の方法"));
         let e = Event::new(
@@ -861,22 +987,214 @@ mod tests {
             json!({ "data": { "judgment": "hold", "judgment_method": "phone" } }),
         );
         let (subject, body) = compose(&e).unwrap();
-        assert_eq!(subject, "【点呼通知】点呼 の判定: hold");
+        assert_eq!(subject, "【IT点呼通知】点呼 の判定: hold");
         assert!(body.contains("確認の方法: phone\n"));
     }
 
     #[test]
-    fn route_splits_notice_from_anomaly() {
+    fn route_splits_into_four_groups() {
         for t in [IT_TENKO_PENDING, REMOTE_TENKO_PENDING, TENKO_JUDGED] {
-            assert_eq!(route(t), ("点呼通知", "【点呼通知】"));
+            assert_eq!(route(t), ("IT点呼通知", "【IT点呼通知】"));
         }
+        assert_eq!(route(TENKO_COMPLETED), ("通常点呼通知", "【通常点呼通知】"));
+        assert_eq!(route(EQUIPMENT_FAILURE), ("機器故障", "【機器故障】"));
         for t in [
             TENKO_ESCALATED,
+            TENKO_CANCELLED,
+            SAFETY_JUDGMENT_FAIL,
             "tenko_interrupted",
             "inspection_ng",
             "tenko_overdue",
         ] {
             assert_eq!(route(t), ("点呼の異常", "【点呼の異常】"));
+        }
+        // notify が回るグループは route の行き先の全部 (重なりなし)
+        let groups: Vec<&str> = GROUPS.iter().map(|(g, _)| *g).collect();
+        assert_eq!(
+            groups,
+            ["点呼の異常", "IT点呼通知", "通常点呼通知", "機器故障"]
+        );
+        for (g, prefix) in GROUPS {
+            assert_eq!(prefix, format!("【{g}】"));
+        }
+    }
+
+    #[test]
+    fn mail_flag_false_only_skips() {
+        let with = |v: Value| Event::new(TENKO_CANCELLED, json!({ "mail": v }));
+        assert!(!mail_wanted(&with(json!(false))));
+        assert!(mail_wanted(&with(json!(true))));
+        assert!(mail_wanted(&with(json!("false"))));
+        assert!(mail_wanted(&Event::new(TENKO_CANCELLED, json!({}))));
+        // data の中の mail は見ない
+        assert!(mail_wanted(&Event::new(
+            TENKO_CANCELLED,
+            json!({ "data": { "mail": false } })
+        )));
+    }
+
+    #[test]
+    fn completed_has_method_and_time() {
+        let e = Event::new(
+            TENKO_COMPLETED,
+            json!({
+                "timestamp": "2026-12-16T00:00:00Z",
+                "data": {
+                    "session_id": "00000000-0000-0000-0000-000000000000",
+                    "employee_name": "完了 八郎",
+                    "tenko_type": "pre_operation",
+                    "tenko_method": "自動点呼",
+                    "completed_at": "2026-12-15T23:59:00Z",
+                    "responsible_manager_name": "運行 管理者",
+                }
+            }),
+        );
+        let (subject, body) = compose(&e).unwrap();
+        assert_eq!(subject, "【通常点呼通知】点呼が完了しました");
+        assert_eq!(
+            body,
+            "点呼が完了しました。\n\n\
+             乗務員: 完了 八郎\n\
+             点呼の種類: 乗務前\n\
+             点呼の方法: 自動点呼\n\
+             完了: 2026-12-16 08:59 (日本時間)\n\
+             運行管理者: 運行 管理者\n\n\
+             このメールは自動点呼の記録から送っています。\n"
+        );
+        // 完了の時刻が無ければ payload の時刻。方法が無ければ行を出さない
+        let e = Event::new(
+            TENKO_COMPLETED,
+            json!({ "timestamp": "2026-12-16T00:00:00Z", "data": {} }),
+        );
+        let (_, body) = compose(&e).unwrap();
+        assert!(body.contains("完了: 2026-12-16 09:00 (日本時間)\n"));
+        assert!(!body.contains("点呼の方法"));
+    }
+
+    #[test]
+    fn cancelled_has_reason() {
+        let e = Event::new(
+            TENKO_CANCELLED,
+            json!({
+                "timestamp": "2026-12-16T01:00:00Z",
+                "data": {
+                    "employee_name": "取消 九郎",
+                    "tenko_type": "post_operation",
+                    "cancel_reason": "放置のため\n取消",
+                }
+            }),
+        );
+        let (subject, body) = compose(&e).unwrap();
+        assert_eq!(subject, "【点呼の異常】点呼が取り消されました");
+        assert_eq!(
+            body,
+            "点呼が取り消されました。\n\n\
+             乗務員: 取消 九郎\n\
+             点呼の種類: 乗務後\n\
+             日時: 2026-12-16 10:00 (日本時間)\n\
+             取消の理由: 放置のため 取消\n\n\
+             このメールは自動点呼の記録から送っています。\n"
+        );
+        let (_, body) = compose(&Event::new(TENKO_CANCELLED, json!({}))).unwrap();
+        assert!(!body.contains("取消の理由"));
+        assert!(body.contains("日時: 不明 (日本時間)\n"));
+    }
+
+    #[test]
+    fn safety_judgment_fail_lists_items() {
+        let e = Event::new(
+            SAFETY_JUDGMENT_FAIL,
+            json!({
+                "timestamp": "2026-12-16T01:00:00Z",
+                "data": {
+                    "employee_name": "判定 十郎",
+                    "tenko_type": "pre_operation",
+                    "failed_items": ["temperature", "illness"],
+                }
+            }),
+        );
+        let (subject, body) = compose(&e).unwrap();
+        assert_eq!(subject, "【点呼の異常】安全運転の判定が不合格になりました");
+        assert_eq!(
+            body,
+            "安全運転の判定が不合格になりました。\n\n\
+             乗務員: 判定 十郎\n\
+             点呼の種類: 乗務前\n\
+             日時: 2026-12-16 10:00 (日本時間)\n\
+             外れた項目: 体温、疾病\n\n\
+             このメールは自動点呼の記録から送っています。\n"
+        );
+        let (_, body) = compose(&Event::new(SAFETY_JUDGMENT_FAIL, json!({}))).unwrap();
+        assert!(!body.contains("外れた項目"));
+    }
+
+    #[test]
+    fn equipment_failure_with_and_without_session() {
+        let e = Event::new(
+            EQUIPMENT_FAILURE,
+            json!({
+                "timestamp": "2026-12-16T02:00:00Z",
+                "data": {
+                    "session_id": null,
+                    "employee_name": null,
+                    "failure_id": "00000000-0000-0000-0000-000000000000",
+                    "failure_type": "kiosk_offline",
+                    "description": "通信が\n途切れた",
+                    "device_name": "第一営業所のキオスク",
+                    "detected_at": "2026-12-16T01:55:00Z",
+                }
+            }),
+        );
+        let (subject, body) = compose(&e).unwrap();
+        assert_eq!(subject, "【機器故障】機器故障を記録しました");
+        assert_eq!(
+            body,
+            "機器故障を記録しました。\n\n\
+             故障の種類: キオスクのオフライン\n\
+             内容: 通信が 途切れた\n\
+             機器: 第一営業所のキオスク\n\
+             検出: 2026-12-16 10:55 (日本時間)\n\n\
+             このメールは自動点呼の記録から送っています。\n"
+        );
+        // 点呼に結び付く故障は乗務員と運行管理者を載せる。機器・検出の時刻が無ければ行を出さない / payload の時刻
+        let e = Event::new(
+            EQUIPMENT_FAILURE,
+            json!({
+                "timestamp": "2026-12-16T02:00:00Z",
+                "data": {
+                    "employee_name": "故障 一郎",
+                    "responsible_manager_name": "運行 管理者",
+                    "failure_type": "manual_report",
+                }
+            }),
+        );
+        let (_, body) = compose(&e).unwrap();
+        assert!(body.contains("故障の種類: 手動の報告\n"));
+        assert!(body.contains("内容: 不明\n"));
+        assert!(!body.contains("機器:"));
+        assert!(body.contains("検出: 2026-12-16 11:00 (日本時間)\n"));
+        assert!(body.contains("乗務員: 故障 一郎\n運行管理者: 運行 管理者\n"));
+    }
+
+    #[test]
+    fn failure_type_labels() {
+        for (t, label) in [
+            ("face_recognition_error", "顔認証のエラー"),
+            ("measurement_recording_failed", "測定の記録の失敗"),
+            ("kiosk_offline", "キオスクのオフライン"),
+            ("database_sync_error", "データベースの同期のエラー"),
+            ("webhook_delivery_failed", "Webhook の送信の失敗"),
+            ("session_state_error", "点呼のセッションの状態のエラー"),
+            ("photo_storage_error", "写真の保存のエラー"),
+            ("manual_report", "手動の報告"),
+            ("other", "other"),
+        ] {
+            assert_eq!(failure_type_label(Some(t)), label);
+        }
+        assert_eq!(failure_type_label(None), UNKNOWN);
+        // 記録できる種類はすべて表示を持つ
+        for t in crate::failures::FAILURE_TYPES {
+            assert_ne!(failure_type_label(Some(t)), t);
         }
     }
 

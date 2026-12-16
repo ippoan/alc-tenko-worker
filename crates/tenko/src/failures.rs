@@ -7,7 +7,10 @@
 //! - `GET /tenko/equipment-failures/{id}/history` — 変更前の行の履歴 `[{changed_at, old_row}]` (古い順。migration 204 の
 //!   trigger が解決の記録のたびに残す。故障も履歴も削除・履歴の更新はできない)。履歴が無ければ空の配列
 //!
-//! rust との違い: 絞り込みは文を組み立てず `($n IS NULL OR ...)` の 1 文にした。
+//! rust との違い: 絞り込みは文を組み立てず `($n IS NULL OR ...)` の 1 文にした。記録 (POST) の後に `equipment_failure` を
+//! 控え ([`crate::deliver::Outbox`]) に積み、worker が応答の後に webhook とグループ「機器故障」へのメールで送る (測定の口から
+//! 預かる [`crate::fire`] と同じ控え。dev端末の要求では積まない)。点呼に結び付く故障は同じ transaction でそのセッションの
+//! 乗務員・点呼の種類・運行管理者を引いて載せ、結び付かなければ null。
 
 use alc_core_wasm::{DeviceDevSlot, TenantId};
 use alc_worker_db::{PgClient, TxOutput};
@@ -19,10 +22,13 @@ use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use const_format::concatcp;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio_postgres::types::Type;
 use tokio_postgres::Error;
 use uuid::Uuid;
 
+use crate::deliver::Event;
+use crate::mail::EQUIPMENT_FAILURE;
 use crate::models::{failure, paging, with_bom, Arg, EquipmentFailure, FAILURE_COLUMNS};
 use crate::records::time;
 use crate::{set_device_dev, AppState};
@@ -96,6 +102,12 @@ pub mod sql {
         FAILURE_COLUMNS
     );
 
+    /// 故障に結び付く点呼のセッション。$1 session_id / $2 tenant_id → employee_id, 社員の名前, tenko_type, responsible_manager_name
+    pub const SESSION: &str = "SELECT s.employee_id, \
+           (SELECT e.name FROM alc_api.employees e WHERE e.id = s.employee_id AND e.tenant_id = s.tenant_id), \
+           s.tenko_type, s.responsible_manager_name \
+         FROM alc_api.tenko_sessions s WHERE s.id = $1 AND s.tenant_id = $2";
+
     /// 絞り込み ($1 tenant_id / $2 failure_type / $3 resolved / $4 session_id / $5 date_from / $6 date_to。NULL は絞らない)
     pub const WHERE: &str = "tenant_id = $1 \
          AND ($2::text IS NULL OR failure_type = $2) \
@@ -147,12 +159,45 @@ pub mod sql {
     );
 }
 
+/// 故障に結び付く点呼のセッションの、メール・webhook に載せる値
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailureSession {
+    pub employee_id: Uuid,
+    pub employee_name: Option<String>,
+    pub tenko_type: String,
+    pub responsible_manager_name: Option<String>,
+}
+
+impl TxOutput for FailureSession {}
+
+/// `equipment_failure` の本文 (測定の口の点呼の節目と同じ形)。点呼に結び付かなければ session_id などは null
+pub fn event_payload(f: &EquipmentFailure, session: Option<&FailureSession>) -> Value {
+    json!({
+        "event": EQUIPMENT_FAILURE,
+        "timestamp": f.created_at,
+        "tenant_id": f.tenant_id,
+        "data": {
+            "session_id": f.session_id,
+            "employee_id": session.map(|s| s.employee_id),
+            "employee_name": session.and_then(|s| s.employee_name.clone()),
+            "tenko_type": session.map(|s| s.tenko_type.clone()),
+            "responsible_manager_name": session.and_then(|s| s.responsible_manager_name.clone()),
+            "failure_id": f.id,
+            "failure_type": f.failure_type,
+            "description": f.description,
+            "device_name": f.affected_device,
+            "detected_at": f.detected_at,
+        }
+    })
+}
+
+/// 記録し、結び付く点呼のセッション (`session_id` が在って引けたとき) も同じ transaction で引く
 pub async fn create(
     pg: &mut PgClient,
     tenant_id: Uuid,
     dev: bool,
     input: CreateFailure,
-) -> Result<EquipmentFailure, Error> {
+) -> Result<(EquipmentFailure, Option<FailureSession>), Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             set_device_dev(tx, dev).await?;
@@ -165,7 +210,20 @@ pub async fn create(
                 (&input.detected_by, Type::TEXT),
                 (&input.session_id, Type::UUID),
             ];
-            Ok(failure(&tx.query_typed_one(sql::INSERT, &args).await?))
+            let row = failure(&tx.query_typed_one(sql::INSERT, &args).await?);
+            let session = match row.session_id {
+                Some(id) => tx
+                    .query_typed_opt(sql::SESSION, &[(&id, Type::UUID), (&tenant_id, Type::UUID)])
+                    .await?
+                    .map(|r| FailureSession {
+                        employee_id: r.get(0),
+                        employee_name: r.get(1),
+                        tenko_type: r.get(2),
+                        responsible_manager_name: r.get(3),
+                    }),
+                None => None,
+            };
+            Ok((row, session))
         })
     })
     .await
@@ -356,9 +414,16 @@ async fn create_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut pg = state.pg.lock().await;
-    let row = create(&mut pg, tenant_id, dev.get(), body)
+    let (row, session) = create(&mut pg, tenant_id, dev.get(), body)
         .await
         .map_err(|e| state.db_fail("failure create", &e))?;
+    // 応答の後に webhook とメールで送る (dev端末の要求では積まない)
+    if !dev.get() {
+        state.outbox.push(
+            tenant_id,
+            Event::new(EQUIPMENT_FAILURE, event_payload(&row, session.as_ref())),
+        );
+    }
     Ok((StatusCode::CREATED, Json(row)))
 }
 
