@@ -1,8 +1,9 @@
 //! 点呼の設定 (alc-migrations 204 の `tenko_settings`。テナントに 1 行)。予定超過とする分数 (自動点呼機器の認定要件の
 //! 業務前 十九・業務後 十)。超過の確認 ([`crate::overdue`]) がこの値を使う。rust-alc-api には無い口。
 //!
-//! - `GET /tenko/settings` — `{"overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt"}`。
-//!   行が無ければ既定の [`DEFAULT_OVERDUE_MINUTES`]・`false`・`"interrupt"`
+//! - `GET /tenko/settings` — `{"overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt",
+//!   "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null}`。
+//!   行が無ければ既定の [`DEFAULT_OVERDUE_MINUTES`]・`false`・`"interrupt"`・`null`・`null`
 //! - `PUT /tenko/settings` — 本文 `{"overdue_minutes": N, "vitals_out_of_range_action": "...", "vitals_auto_remote": bool}`
 //!   (N は 1〜1440 の整数) で置き換える (upsert)。後ろの 2 つは省略できる (どちらも無ければ今の値のまま)。応答は保存後の設定。
 //!   外れた値・読めない本文 (3 値以外の `vitals_out_of_range_action` を含む) は 400 `{"error": "<語>"}`
@@ -19,6 +20,11 @@
 //! - 新しい値が来たらそれが勝つ
 //! - 旧 bool だけ来たら `true` は `auto_remote`。`false` は今の新列が `auto_remote` のときだけ `interrupt` に戻し、
 //!   `interrupt`・`cancel` はそのまま (古い画面が `cancel` を `interrupt` に戻さないため)
+//!
+//! `vitals_cancel_reason`・`vitals_cancel_alternative_measure` (alc-migrations 265) は、`cancel` で自動で「中断で終了」にした点呼に
+//! measurements-worker が入れる理由と代替措置 (業務前 二十・二十三 のタ)。NULL = 既定の文 (measurements-worker が持つ)。PUT は:
+//! - 項目を送らない・`null` — 今の値のまま (古い画面)
+//! - 送る — 前後の空白を除いて空なら NULL (既定の文へ戻す)、空でなければその文
 //!
 //! 権限は予定 ([`crate::schedules`]) の口と同じ (テナントのヘッダーだけ。auth-worker が役割を見て通す)。この表は dev の軸を持たない。
 
@@ -49,15 +55,29 @@ pub struct TenkoSettings {
     /// 古い画面のための互換の欄。DB の列ではなく `vitals_out_of_range_action` から作る
     pub vitals_auto_remote: bool,
     pub vitals_out_of_range_action: String,
+    /// `cancel` で自動で中断で終了にした点呼の理由 (NULL = 既定の文)
+    pub vitals_cancel_reason: Option<String>,
+    /// 同じく代替措置 (NULL = 既定の文)
+    pub vitals_cancel_alternative_measure: Option<String>,
 }
 
 impl TenkoSettings {
-    /// DB の 2 列から作る (`vitals_auto_remote` は新列から導く)
+    /// DB の列から作る (`vitals_auto_remote` は新列から導く)
     pub fn new(overdue_minutes: i32, vitals_out_of_range_action: String) -> Self {
         Self {
             overdue_minutes,
             vitals_auto_remote: vitals_out_of_range_action == OutOfRangeAction::AutoRemote.as_str(),
             vitals_out_of_range_action,
+            vitals_cancel_reason: None,
+            vitals_cancel_alternative_measure: None,
+        }
+    }
+
+    fn from_row(r: &tokio_postgres::Row) -> Self {
+        Self {
+            vitals_cancel_reason: r.get(2),
+            vitals_cancel_alternative_measure: r.get(3),
+            ..Self::new(r.get(0), r.get(1))
         }
     }
 }
@@ -89,26 +109,50 @@ pub struct TenkoSettingsInput {
     pub vitals_out_of_range_action: Option<OutOfRangeAction>,
     #[serde(default)]
     pub vitals_auto_remote: Option<bool>,
+    /// 送らない・null = 今のまま。空 (空白だけ) = NULL へ戻す
+    #[serde(default)]
+    pub vitals_cancel_reason: Option<String>,
+    /// 同上
+    #[serde(default)]
+    pub vitals_cancel_alternative_measure: Option<String>,
+}
+
+/// PUT の任意の欄 (分数のほか)。どれも None = 今の値のまま
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SettingsPatch {
+    pub action: Option<OutOfRangeAction>,
+    pub legacy_auto_remote: Option<bool>,
+    pub cancel_reason: Option<String>,
+    pub cancel_alternative_measure: Option<String>,
 }
 
 impl TxOutput for TenkoSettings {}
 
 pub mod sql {
     /// $1 tenant_id
-    pub const GET: &str = "SELECT overdue_minutes, vitals_out_of_range_action \
-         FROM alc_api.tenko_settings WHERE tenant_id = $1";
+    pub const GET: &str = "SELECT overdue_minutes, vitals_out_of_range_action, \
+         vitals_cancel_reason, vitals_cancel_alternative_measure FROM alc_api.tenko_settings WHERE tenant_id = $1";
 
     /// $1 tenant_id / $2 overdue_minutes / $3 vitals_out_of_range_action / $4 API の旧 bool
     /// ($3・$4 とも NULL = 今の値のまま。行が無ければ interrupt)。$3 が $4 より優先。
-    /// 旧 bool の false は、今の新列が auto_remote のときだけ interrupt に戻す (cancel を潰さない)
+    /// 旧 bool の false は、今の新列が auto_remote のときだけ interrupt に戻す (cancel を潰さない)。
+    /// $5 vitals_cancel_reason / $6 vitals_cancel_alternative_measure: NULL = 今の値のまま、
+    /// それ以外は前後の空白を除いて空なら NULL (既定の文へ戻す)
     pub const UPSERT: &str = "INSERT INTO alc_api.tenko_settings AS s \
-         (tenant_id, overdue_minutes, vitals_out_of_range_action) \
-         VALUES ($1, $2, COALESCE($3, CASE WHEN $4 THEN 'auto_remote' ELSE 'interrupt' END)) \
+         (tenant_id, overdue_minutes, vitals_out_of_range_action, \
+         vitals_cancel_reason, vitals_cancel_alternative_measure) \
+         VALUES ($1, $2, COALESCE($3, CASE WHEN $4 THEN 'auto_remote' ELSE 'interrupt' END), \
+         NULLIF(btrim($5), ''), NULLIF(btrim($6), '')) \
          ON CONFLICT (tenant_id) DO UPDATE SET overdue_minutes = EXCLUDED.overdue_minutes, \
          vitals_out_of_range_action = COALESCE($3, CASE WHEN $4 THEN 'auto_remote' \
          WHEN NOT $4 AND s.vitals_out_of_range_action = 'auto_remote' THEN 'interrupt' \
-         ELSE s.vitals_out_of_range_action END), updated_at = NOW() \
-         RETURNING overdue_minutes, vitals_out_of_range_action";
+         ELSE s.vitals_out_of_range_action END), \
+         vitals_cancel_reason = CASE WHEN $5 IS NULL THEN s.vitals_cancel_reason \
+         ELSE NULLIF(btrim($5), '') END, \
+         vitals_cancel_alternative_measure = CASE WHEN $6 IS NULL THEN s.vitals_cancel_alternative_measure \
+         ELSE NULLIF(btrim($6), '') END, updated_at = NOW() \
+         RETURNING overdue_minutes, vitals_out_of_range_action, \
+         vitals_cancel_reason, vitals_cancel_alternative_measure";
 }
 
 pub async fn get_settings(pg: &mut PgClient, tenant_id: Uuid) -> Result<TenkoSettings, Error> {
@@ -122,7 +166,7 @@ pub async fn get_settings(pg: &mut PgClient, tenant_id: Uuid) -> Result<TenkoSet
                     DEFAULT_OVERDUE_MINUTES,
                     OutOfRangeAction::Interrupt.as_str().to_owned(),
                 ),
-                |r| TenkoSettings::new(r.get(0), r.get(1)),
+                |r| TenkoSettings::from_row(&r),
             ))
         })
     })
@@ -133,9 +177,14 @@ pub async fn put_settings(
     pg: &mut PgClient,
     tenant_id: Uuid,
     overdue_minutes: i32,
-    action: Option<OutOfRangeAction>,
-    legacy_auto_remote: Option<bool>,
+    patch: SettingsPatch,
 ) -> Result<TenkoSettings, Error> {
+    let SettingsPatch {
+        action,
+        legacy_auto_remote,
+        cancel_reason,
+        cancel_alternative_measure,
+    } = patch;
     let action: Option<&'static str> = action.map(OutOfRangeAction::as_str);
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
@@ -147,10 +196,12 @@ pub async fn put_settings(
                         (&overdue_minutes, Type::INT4),
                         (&action, Type::TEXT),
                         (&legacy_auto_remote, Type::BOOL),
+                        (&cancel_reason, Type::TEXT),
+                        (&cancel_alternative_measure, Type::TEXT),
                     ],
                 )
                 .await?;
-            Ok(TenkoSettings::new(row.get(0), row.get(1)))
+            Ok(TenkoSettings::from_row(&row))
         })
     })
     .await
@@ -191,8 +242,12 @@ async fn put_handler(
         &mut pg,
         tenant_id,
         body.overdue_minutes,
-        body.vitals_out_of_range_action,
-        body.vitals_auto_remote,
+        SettingsPatch {
+            action: body.vitals_out_of_range_action,
+            legacy_auto_remote: body.vitals_auto_remote,
+            cancel_reason: body.vitals_cancel_reason,
+            cancel_alternative_measure: body.vitals_cancel_alternative_measure,
+        },
     )
     .await
     {

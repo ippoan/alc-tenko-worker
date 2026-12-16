@@ -391,6 +391,8 @@ pub mod ja {
     pub const STATUS: &[(&str, &str)] = &[("completed", "完了"), ("interrupted", "中断")];
     /// 中止 (乗務員の側の理由で止めた) として扱う取消の理由 (alc-app の `isTenkoAborted`)
     pub const ABORT_CANCEL_REASONS: [&str; 2] = ["アルコール検知", "日常点検異常"];
+    /// 「中断で終了」した記録 (record_data に `interrupt_closed_at`) の状態。status によらずこれ
+    pub const INTERRUPT_CLOSED: &str = "中断で終了";
     /// 安全判定 (点呼の詳細の表示)
     pub const SAFETY: &[(&str, &str)] = &[("pass", "合格"), ("fail", "不合格")];
     /// 安全判定の不合格項目のうち自己申告 (点呼の詳細の `selfDeclarationLabel`)
@@ -442,8 +444,9 @@ pub mod ja {
 
 /// CSV の見出し (rust の 39 列 + 自己点検表の 8 列。record_data から読む 9 列のあとに、安全の判定の基準値との差 3 列
 /// (業務前 二十三 ヌ。`safety_judgment.medical_diffs`))、判定の最初と最新の 5 列、血圧の測定時刻・測定元の 2 列、
-/// 本人確認の写真・録画と吹きかけの録画の有無の 3 列 ([`sql::MEDIA_FLAGS`])、親の点呼の記録の ID ([`sql::PARENT_RECORD`])
-pub const CSV_HEADER: [&str; 58] = [
+/// 本人確認の写真・録画と吹きかけの録画の有無の 3 列 ([`sql::MEDIA_FLAGS`])、親の点呼の記録の ID ([`sql::PARENT_RECORD`])、
+/// 「中断で終了」の理由・終了した運行管理者・時刻の 3 列 (record_data から。業務前 二十・二十三 のタ。[`interrupt_closed_at`])
+pub const CSV_HEADER: [&str; 61] = [
     "record_id",
     "employee_name",
     "tenko_type",
@@ -502,10 +505,13 @@ pub const CSV_HEADER: [&str; 58] = [
     "identity_has_clip",
     "blow_has_video",
     "parent_record_id",
+    "interrupt_close_reason",
+    "interrupt_closed_by_name",
+    "interrupt_closed_at",
 ];
 
 /// 日本語の見出し ([`CSV_HEADER`] と同じ順。alc-app の `TENKO_CSV_HEADER_JA` の写し。括弧は自動点呼の告示の記録事項の項目)
-pub const CSV_HEADER_JA: [&str; 58] = [
+pub const CSV_HEADER_JA: [&str; 61] = [
     "記録ID",
     "乗務員 (業務前 要件20・23 のロ / 業務後 要件11・14 のロ)",
     "点呼種別",
@@ -564,7 +570,17 @@ pub const CSV_HEADER_JA: [&str; 58] = [
     "本人確認の録画 (業務前 要件20・23 のチ / 業務後 要件11・14 のチ)",
     "吹きかけの録画 (業務前 要件20・23 のチ / 業務後 要件11・14 のチ)",
     "親の点呼の記録ID",
+    "中断で終了の理由 (業務前 要件20・23 のタ)",
+    "中断で終了した運行管理者 (業務前 要件20・23 のタ)",
+    "中断で終了した時刻 (業務前 要件20・23 のタ)",
 ];
+
+/// 「中断で終了」した時刻 (record_data の UTC の RFC 3339 の文字列)。無い・読めなければ None
+pub fn interrupt_closed_at(record_data: &serde_json::Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(&record_data_str(record_data, "interrupt_closed_at"))
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
 
 /// 記録 1 件の CSV の行
 pub fn csv_row(r: &TenkoRecord, f: CsvFormat) -> Vec<String> {
@@ -580,6 +596,7 @@ pub fn csv_row(r: &TenkoRecord, f: CsvFormat) -> Vec<String> {
     };
     let (bp_at, bp_from) = bp_source(r);
     let cancel_reason = record_data_str(&r.record_data, "cancel_reason");
+    let closed_at = interrupt_closed_at(&r.record_data);
     let alcohol_result = r.alcohol_result.clone().unwrap_or_default();
     vec![
         r.id.to_string(),
@@ -588,6 +605,7 @@ pub fn csv_row(r: &TenkoRecord, f: CsvFormat) -> Vec<String> {
         csv_tenko_method(&r.tenko_method, r.manager_judgment_method.as_deref()).to_string(),
         match f {
             CsvFormat::Default => r.status.clone(),
+            CsvFormat::Ja if closed_at.is_some() => ja::INTERRUPT_CLOSED.to_string(),
             CsvFormat::Ja => ja::status(r.status.clone(), &cancel_reason),
         },
         r.responsible_manager_name.clone().unwrap_or_default(),
@@ -655,6 +673,9 @@ pub fn csv_row(r: &TenkoRecord, f: CsvFormat) -> Vec<String> {
         f.flag(Some(r.identity_has_clip)),
         f.flag(Some(r.blow_has_video)),
         opt(r.parent_record_id),
+        record_data_str(&r.record_data, "interrupt_close_reason"),
+        record_data_str(&r.record_data, "interrupt_closed_by_name"),
+        time(closed_at),
     ]
 }
 
@@ -753,6 +774,17 @@ mod tests {
         assert_eq!(inspection(None), "");
         assert_eq!(record_data_str(&json!({ "k": "v", "n": 1 }), "k"), "v");
         assert_eq!(record_data_str(&json!({ "n": 1 }), "n"), "");
+        assert_eq!(
+            time(interrupt_closed_at(
+                &json!({ "interrupt_closed_at": "2026-12-16T01:02:03.456Z" })
+            )),
+            "2026-12-16T10:02:03.456+09:00"
+        );
+        assert_eq!(
+            interrupt_closed_at(&json!({ "interrupt_closed_at": "昨日" })),
+            None
+        );
+        assert_eq!(interrupt_closed_at(&json!({})), None);
     }
 
     #[test]

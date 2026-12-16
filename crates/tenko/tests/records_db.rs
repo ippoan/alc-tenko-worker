@@ -238,7 +238,7 @@ async fn csv_reads_judgment_and_rewrites_method() {
     assert_eq!(&got.body[..3], &[0xEF, 0xBB, 0xBF]);
     let text = String::from_utf8(got.body[3..].to_vec()).unwrap();
     let mut rdr = csv::Reader::from_reader(text.as_bytes());
-    assert_eq!(rdr.headers().unwrap().len(), 58);
+    assert_eq!(rdr.headers().unwrap().len(), 61);
     assert_eq!(
         rdr.headers()
             .unwrap()
@@ -262,7 +262,10 @@ async fn csv_reads_judgment_and_rewrites_method() {
             "identity_has_face_photo",
             "identity_has_clip",
             "blow_has_video",
-            "parent_record_id"
+            "parent_record_id",
+            "interrupt_close_reason",
+            "interrupt_closed_by_name",
+            "interrupt_closed_at"
         ]
     );
     let h = rdr.headers().unwrap().clone();
@@ -839,7 +842,7 @@ async fn csv_parent_record_id() {
 
     for q in ["", "?format=ja"] {
         let (h, rows) = csv_body(&app, t, q).await;
-        assert_eq!(h.len(), 58, "{q}");
+        assert_eq!(h.len(), 61, "{q}");
         let got = rows
             .iter()
             .map(|r| (r[0].to_string(), r[57].to_string()))
@@ -920,7 +923,7 @@ async fn csv_format_ja() {
     .await;
 
     let (h, rows) = csv_body(&app, t, "?format=ja").await;
-    assert_eq!(h.len(), 58);
+    assert_eq!(h.len(), 61);
     assert_eq!(h[0], "記録ID");
     assert_eq!(
         h[3],
@@ -975,4 +978,82 @@ async fn csv_format_ja() {
             );
         }
     }
+}
+
+/// 「中断で終了」の 3 列 (理由・終了した運行管理者・時刻。業務前 二十・二十三 のタ): record_data から読み、時刻は日本時間。
+/// 無い記録は空欄。`?format=ja` の状態は「中断で終了」(時刻が読めないものは元の状態のまま)
+#[tokio::test]
+async fn csv_interrupt_close() {
+    let app = app().await;
+    let t = tenant().await;
+    let e = employee(t, "中断 三郎").await;
+    let closed = session(t, e, "自動点呼", "interrupted", false, None).await;
+    record(
+        t,
+        closed,
+        e,
+        "2026-12-10T09:00:00Z",
+        false,
+        &[
+            ("status", "'interrupted'"),
+            (
+                "record_data",
+                r#"'{"interrupt_close_reason": "血圧が平時の値から外れた", "interrupt_closed_by_name": "管理 花子", "interrupt_closed_at": "2026-12-10T15:30:00.250Z", "alternative_measure": "別の乗務員に交替"}'"#,
+            ),
+        ],
+    )
+    .await;
+    let broken = session(t, e, "自動点呼", "interrupted", false, None).await;
+    record(
+        t,
+        broken,
+        e,
+        "2026-12-11T09:00:00Z",
+        false,
+        &[
+            ("status", "'interrupted'"),
+            ("record_data", r#"'{"interrupt_closed_at": "不明"}'"#),
+        ],
+    )
+    .await;
+    let plain = session(t, e, "自動点呼", "completed", false, None).await;
+    record(t, plain, e, "2026-12-12T09:00:00Z", false, &[]).await;
+
+    let (h, rows) = csv_body(&app, t, "").await;
+    assert_eq!(
+        (h[58].as_str(), h[59].as_str(), h[60].as_str()),
+        (
+            "interrupt_close_reason",
+            "interrupt_closed_by_name",
+            "interrupt_closed_at"
+        )
+    );
+    let (r_plain, r_broken, r_closed) = (&rows[0], &rows[1], &rows[2]);
+    assert_eq!(
+        (&r_closed[58], &r_closed[59], &r_closed[60]),
+        (
+            "血圧が平時の値から外れた",
+            "管理 花子",
+            "2026-12-11T00:30:00.250+09:00"
+        )
+    );
+    assert_eq!(&r_closed[43], "別の乗務員に交替");
+    assert_eq!(&r_closed[4], "interrupted");
+    assert_eq!((&r_broken[58], &r_broken[60]), ("", ""));
+    assert_eq!((&r_plain[58], &r_plain[59], &r_plain[60]), ("", "", ""));
+
+    let (h, rows) = csv_body(&app, t, "?format=ja").await;
+    assert_eq!(
+        (h[58].as_str(), h[59].as_str(), h[60].as_str()),
+        (
+            "中断で終了の理由 (業務前 要件20・23 のタ)",
+            "中断で終了した運行管理者 (業務前 要件20・23 のタ)",
+            "中断で終了した時刻 (業務前 要件20・23 のタ)"
+        )
+    );
+    assert_eq!(
+        (&rows[2][4], &rows[1][4], &rows[0][4]),
+        ("中断で終了", "中断", "完了")
+    );
+    assert_eq!(&rows[2][60], "2026-12-11T00:30:00.250+09:00");
 }

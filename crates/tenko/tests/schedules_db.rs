@@ -378,7 +378,7 @@ async fn settings_get_put() {
         (got.status, got.json()),
         (
             200,
-            json!({ "overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
+            json!({ "overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt", "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null })
         )
     );
 
@@ -409,7 +409,7 @@ async fn settings_get_put() {
         call(&app, "GET", "/api/tenko/settings", Some(t), None)
             .await
             .json(),
-        json!({ "overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
+        json!({ "overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt", "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null })
     );
 
     // 境界ちょうどは通り、upsert (行が在っても置き換わる)
@@ -426,7 +426,7 @@ async fn settings_get_put() {
             (r.status, r.json()),
             (
                 200,
-                json!({ "overdue_minutes": m, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
+                json!({ "overdue_minutes": m, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt", "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null })
             )
         );
     }
@@ -434,7 +434,7 @@ async fn settings_get_put() {
         call(&app, "GET", "/api/tenko/settings", Some(t), None)
             .await
             .json(),
-        json!({ "overdue_minutes": 90, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
+        json!({ "overdue_minutes": 90, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt", "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null })
     );
 
     // 企業オプション「自動で遠隔点呼へ」: 送れば変わり、省略すれば今の値のまま (分数だけ送る画面を壊さない)
@@ -450,7 +450,7 @@ async fn settings_get_put() {
         (r.status, r.json()),
         (
             200,
-            json!({ "overdue_minutes": 90, "vitals_auto_remote": true, "vitals_out_of_range_action": "auto_remote" })
+            json!({ "overdue_minutes": 90, "vitals_auto_remote": true, "vitals_out_of_range_action": "auto_remote", "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null })
         )
     );
     let r = call(
@@ -465,7 +465,7 @@ async fn settings_get_put() {
         (r.status, r.json()),
         (
             200,
-            json!({ "overdue_minutes": 45, "vitals_auto_remote": true, "vitals_out_of_range_action": "auto_remote" })
+            json!({ "overdue_minutes": 45, "vitals_auto_remote": true, "vitals_out_of_range_action": "auto_remote", "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null })
         )
     );
     let r = call(
@@ -492,7 +492,7 @@ async fn settings_get_put() {
         (r.status, r.json()),
         (
             200,
-            json!({ "overdue_minutes": 90, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
+            json!({ "overdue_minutes": 90, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt", "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null })
         )
     );
     let rows: i64 = admin()
@@ -510,7 +510,7 @@ async fn settings_get_put() {
         call(&app, "GET", "/api/tenko/settings", Some(other), None)
             .await
             .json(),
-        json!({ "overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt" })
+        json!({ "overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt", "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null })
     );
     // テナントのヘッダーが無ければ 401
     assert_eq!(
@@ -538,7 +538,7 @@ async fn settings_out_of_range_action_and_legacy_bool() {
     let expect = |remote: bool, action: &str| {
         (
             200,
-            json!({ "overdue_minutes": 60, "vitals_auto_remote": remote, "vitals_out_of_range_action": action }),
+            json!({ "overdue_minutes": 60, "vitals_auto_remote": remote, "vitals_out_of_range_action": action, "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null }),
         )
     };
 
@@ -621,6 +621,87 @@ async fn settings_out_of_range_action_and_legacy_bool() {
 
 /// ダッシュボードの超過の一覧は通知と同じ規則: テナントの分数 (行が無ければ 60)、完了していない予定
 /// (未消費、または消費したセッションが completed・cancelled 以外)
+/// 中止 (`cancel`) で自動で中断で終了にした点呼の理由・代替措置 (alc-migrations 265): 送らない・null = 今のまま、
+/// 空 (空白だけ) = NULL (既定の文へ戻す)、文 = 前後の空白を除いて保存。行が無いところへの INSERT も同じ
+#[tokio::test]
+async fn settings_cancel_reason_and_measure() {
+    let app = app().await;
+    let t = tenant().await;
+    let put = |tenant: Uuid, body: Value| {
+        let app = &app;
+        async move {
+            let r = call(app, "PUT", "/api/tenko/settings", Some(tenant), Some(body)).await;
+            assert_eq!(r.status, 200);
+            let v = r.json();
+            (
+                v["vitals_cancel_reason"].clone(),
+                v["vitals_cancel_alternative_measure"].clone(),
+            )
+        }
+    };
+
+    // 行が無いところへ INSERT: 文は前後の空白を除いて保存、空白だけは NULL
+    assert_eq!(
+        put(
+            t,
+            json!({ "overdue_minutes": 60, "vitals_cancel_reason": "  体温が外れたため中止 ", "vitals_cancel_alternative_measure": " " })
+        )
+        .await,
+        (json!("体温が外れたため中止"), json!(null))
+    );
+    // 送らない (古い画面) = 今のまま
+    assert_eq!(
+        put(t, json!({ "overdue_minutes": 30 })).await,
+        (json!("体温が外れたため中止"), json!(null))
+    );
+    // null も今のまま
+    assert_eq!(
+        put(
+            t,
+            json!({ "overdue_minutes": 30, "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": "別の乗務員に交替" })
+        )
+        .await,
+        (json!("体温が外れたため中止"), json!("別の乗務員に交替"))
+    );
+    // 空文字 = NULL (既定の文へ戻す)。片方だけ
+    assert_eq!(
+        put(
+            t,
+            json!({ "overdue_minutes": 30, "vitals_cancel_reason": "" })
+        )
+        .await,
+        (json!(null), json!("別の乗務員に交替"))
+    );
+    // GET も同じ値
+    let got = call(&app, "GET", "/api/tenko/settings", Some(t), None)
+        .await
+        .json();
+    assert_eq!(
+        got,
+        json!({ "overdue_minutes": 30, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt", "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": "別の乗務員に交替" })
+    );
+    // 型違いは 400
+    let r = call(
+        &app,
+        "PUT",
+        "/api/tenko/settings",
+        Some(t),
+        Some(json!({ "overdue_minutes": 30, "vitals_cancel_reason": 1 })),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()["error"].clone()),
+        (400, json!("invalid_body"))
+    );
+    // 行が無いところへ送らない INSERT は両方 NULL
+    let fresh = tenant().await;
+    assert_eq!(
+        put(fresh, json!({ "overdue_minutes": 60 })).await,
+        (json!(null), json!(null))
+    );
+    assert!(app.logs().is_empty());
+}
+
 #[tokio::test]
 async fn dashboard_overdue_follows_tenant_minutes_and_unfinished_sessions() {
     let app = app().await;
