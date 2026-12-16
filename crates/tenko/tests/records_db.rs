@@ -238,7 +238,7 @@ async fn csv_reads_judgment_and_rewrites_method() {
     assert_eq!(&got.body[..3], &[0xEF, 0xBB, 0xBF]);
     let text = String::from_utf8(got.body[3..].to_vec()).unwrap();
     let mut rdr = csv::Reader::from_reader(text.as_bytes());
-    assert_eq!(rdr.headers().unwrap().len(), 61);
+    assert_eq!(rdr.headers().unwrap().len(), 62);
     assert_eq!(
         rdr.headers()
             .unwrap()
@@ -265,7 +265,8 @@ async fn csv_reads_judgment_and_rewrites_method() {
             "parent_record_id",
             "interrupt_close_reason",
             "interrupt_closed_by_name",
-            "interrupt_closed_at"
+            "interrupt_closed_at",
+            "vehicle_number_typed"
         ]
     );
     let h = rdr.headers().unwrap().clone();
@@ -842,7 +843,7 @@ async fn csv_parent_record_id() {
 
     for q in ["", "?format=ja"] {
         let (h, rows) = csv_body(&app, t, q).await;
-        assert_eq!(h.len(), 61, "{q}");
+        assert_eq!(h.len(), 62, "{q}");
         let got = rows
             .iter()
             .map(|r| (r[0].to_string(), r[57].to_string()))
@@ -923,7 +924,7 @@ async fn csv_format_ja() {
     .await;
 
     let (h, rows) = csv_body(&app, t, "?format=ja").await;
-    assert_eq!(h.len(), 61);
+    assert_eq!(h.len(), 62);
     assert_eq!(h[0], "記録ID");
     assert_eq!(
         h[3],
@@ -981,7 +982,8 @@ async fn csv_format_ja() {
 }
 
 /// 「中断で終了」の 3 列 (理由・終了した運行管理者・時刻。業務前 二十・二十三 のタ): record_data から読み、時刻は日本時間。
-/// 無い記録は空欄。`?format=ja` の状態は「中断で終了」(時刻が読めないものは元の状態のまま)
+/// 無い記録は空欄。`?format=ja` の状態は「中断で終了」(時刻が読めないものは元の状態のまま)。
+/// 末尾の「乗務員が入力した車両番号」(record_data の `vehicle_number_typed`) もここで見る (無い記録は空欄)
 #[tokio::test]
 async fn csv_interrupt_close() {
     let app = app().await;
@@ -998,7 +1000,7 @@ async fn csv_interrupt_close() {
             ("status", "'interrupted'"),
             (
                 "record_data",
-                r#"'{"interrupt_close_reason": "血圧が平時の値から外れた", "interrupt_closed_by_name": "管理 花子", "interrupt_closed_at": "2026-12-10T15:30:00.250Z", "alternative_measure": "別の乗務員に交替"}'"#,
+                r#"'{"interrupt_close_reason": "血圧が平時の値から外れた", "interrupt_closed_by_name": "管理 花子", "interrupt_closed_at": "2026-12-10T15:30:00.250Z", "alternative_measure": "別の乗務員に交替", "vehicle_number_typed": "3728"}'"#,
             ),
         ],
     )
@@ -1041,6 +1043,9 @@ async fn csv_interrupt_close() {
     assert_eq!(&r_closed[4], "interrupted");
     assert_eq!((&r_broken[58], &r_broken[60]), ("", ""));
     assert_eq!((&r_plain[58], &r_plain[59], &r_plain[60]), ("", "", ""));
+    // 乗務員が打った車両番号 (末尾の列)。key が無い記録は空
+    assert_eq!(h[61].as_str(), "vehicle_number_typed");
+    assert_eq!((&r_closed[61], &r_plain[61]), ("3728", ""));
 
     let (h, rows) = csv_body(&app, t, "?format=ja").await;
     assert_eq!(
@@ -1056,4 +1061,6 @@ async fn csv_interrupt_close() {
         ("中断で終了", "中断", "完了")
     );
     assert_eq!(&rows[2][60], "2026-12-11T00:30:00.250+09:00");
+    assert_eq!(h[61].as_str(), "乗務員が入力した車両番号");
+    assert_eq!((&rows[2][61], &rows[0][61]), ("3728", ""));
 }

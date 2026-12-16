@@ -445,8 +445,9 @@ pub mod ja {
 /// CSV の見出し (rust の 39 列 + 自己点検表の 8 列。record_data から読む 9 列のあとに、安全の判定の基準値との差 3 列
 /// (業務前 二十三 ヌ。`safety_judgment.medical_diffs`))、判定の最初と最新の 5 列、血圧の測定時刻・測定元の 2 列、
 /// 本人確認の写真・録画と吹きかけの録画の有無の 3 列 ([`sql::MEDIA_FLAGS`])、親の点呼の記録の ID ([`sql::PARENT_RECORD`])、
-/// 「中断で終了」の理由・終了した運行管理者・時刻の 3 列 (record_data から。業務前 二十・二十三 のタ。[`interrupt_closed_at`])
-pub const CSV_HEADER: [&str; 61] = [
+/// 「中断で終了」の理由・終了した運行管理者・時刻の 3 列 (record_data から。業務前 二十・二十三 のタ。[`interrupt_closed_at`])、
+/// 乗務員が入力欄に打った車両番号 (record_data から。候補を自動で選んだときも打った値のまま。無い古い記録は空)
+pub const CSV_HEADER: [&str; 62] = [
     "record_id",
     "employee_name",
     "tenko_type",
@@ -508,10 +509,11 @@ pub const CSV_HEADER: [&str; 61] = [
     "interrupt_close_reason",
     "interrupt_closed_by_name",
     "interrupt_closed_at",
+    "vehicle_number_typed",
 ];
 
 /// 日本語の見出し ([`CSV_HEADER`] と同じ順。alc-app の `TENKO_CSV_HEADER_JA` の写し。括弧は自動点呼の告示の記録事項の項目)
-pub const CSV_HEADER_JA: [&str; 61] = [
+pub const CSV_HEADER_JA: [&str; 62] = [
     "記録ID",
     "乗務員 (業務前 要件20・23 のロ / 業務後 要件11・14 のロ)",
     "点呼種別",
@@ -573,6 +575,7 @@ pub const CSV_HEADER_JA: [&str; 61] = [
     "中断で終了の理由 (業務前 要件20・23 のタ)",
     "中断で終了した運行管理者 (業務前 要件20・23 のタ)",
     "中断で終了した時刻 (業務前 要件20・23 のタ)",
+    "乗務員が入力した車両番号",
 ];
 
 /// 「中断で終了」した時刻 (record_data の UTC の RFC 3339 の文字列)。無い・読めなければ None
@@ -676,6 +679,7 @@ pub fn csv_row(r: &TenkoRecord, f: CsvFormat) -> Vec<String> {
         record_data_str(&r.record_data, "interrupt_close_reason"),
         record_data_str(&r.record_data, "interrupt_closed_by_name"),
         time(closed_at),
+        record_data_str(&r.record_data, "vehicle_number_typed"),
     ]
 }
 
