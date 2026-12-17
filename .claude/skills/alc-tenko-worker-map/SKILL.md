@@ -42,8 +42,8 @@ description: alc-tenko-worker (点呼 tenko の Cloudflare Worker `alc-tenko` �
 | `consignments.rs` | `/tenko/consignments`・`/{id}` | 受委託 (委託 → 受託の営業所の組、admin だけ) |
 | `call.rs` | `/tenko-call/numbers`・`/{id}`・`/drivers` / 公開: `/tenko-call/register`・`/tenko-call/tenko` | 点呼の電話。公開の 2 口はテナントのヘッダーを見ない |
 | `fire.rs` | `POST /internal/webhooks/fire` (`/api` の外) | 測定の口 (alc-measurements-worker) から webhook を預かり `outbox` に積む |
-| `deliver.rs`・`overdue.rs`・`mail.rs` | (口なし) | webhook の送信 (署名・再送・記録) / 予定超過の確認 (`CLAIM` で印を先に付けた予定だけ送る) / 点呼のメール (`route` で「点呼の異常」と「点呼通知」に分ける) |
-| `it_pending.rs`・`stale.rs` | (口なし) | IT点呼・遠隔点呼 の判定待ちの毎朝のまとめ (「点呼通知」へ) / 止まった点呼の自動取消 (最後の動きから 60 分、本番と dev の行) |
+| `deliver.rs`・`overdue.rs`・`mail.rs` | (口なし) | webhook の送信 (署名・再送・記録) / 予定超過の確認 (`CLAIM` で印を先に付けた予定だけ送る) / 点呼のメール (`route` で「点呼の異常」・「IT点呼通知」・「通常点呼通知」・「機器故障」に分ける) |
+| `it_pending.rs`・`stale.rs` | (口なし) | IT点呼・遠隔点呼 の判定待ちの毎朝のまとめ (「IT点呼通知」へ) / 止まった点呼の自動取消 (最後の動きから 60 分、本番と dev の行) |
 | `models.rs` | (口なし) | 行の型・列・頁 |
 
 ## テストと gate
