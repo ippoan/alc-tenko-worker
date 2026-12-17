@@ -51,20 +51,22 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   3 回 × 7 秒 + 待ち 1 秒 + 5 秒 = 最長 27 秒で、`wait_until` の上限 = 応答の後 30 秒に収める)。
 - **webhook を預かる口** (`fire.rs`、`POST /internal/webhooks/fire`): 点呼の段を進める測定の口 (alc-measurements-worker) が
   Service Binding で渡す。**`/api` の外に置く** (auth-worker は `/api/...` しか渡さないので外から届かない。振り分けの表にも載せない)。
-  種類は `EVENT_TYPES` の 8 つ、payload の `tenant_id` はヘッダーのテナントと一致 (でなければ 400)、dev端末の要求は積まない。
-  積んだ控え (`outbox`) を応答の後の `deliver_all` で送る。
+  種類は `EVENT_TYPES` の 12、payload の `tenant_id` はヘッダーのテナントと一致 (でなければ 400)、dev端末の要求は積まない。
+  積んだ控え (`outbox`) を応答の後の `deliver_all` で送る。payload の一番外の `mail` が false の控えはメールだけ送らず
+  (`mail::mail_wanted`。同じ出来事のメールを 1 通にする)、webhook の本文からはその鍵を外す。
 - **予定超過の確認** (`overdue.rs`、W7c): `src/lib.rs` の `scheduled` (wrangler.toml の `[triggers]` = 毎時 0 分、**本番だけ**。triggers は env に
   継承されるので env.staging / env.local は `crons = []`、check-exposure.sh が検査) から `overdue::run`。未通知の超過した予定を持つテナントを
   SECURITY DEFINER の関数で引き、**通知済みの印を先に付ける UPDATE** (`sql::CLAIM`) が返した予定だけを `deliver` で送る (2 つの実行が
   重なっても 1 回だけ。rust は読む → 印 → 送るで重なると 2 回送りえた)。超過 = 時刻 + テナントの分数 を過ぎても点呼が完了していない (未消費、または消費したセッションが completed・cancelled 以外で「中断で終了」(`interrupt_closed_at`) もしていない。中断で終了した点呼は終わっているので超過にも通知にも入らない)。分数は CLAIM の中で引く。dev の軸は立てない。
-- **点呼のメールの宛先は種類で 2 つのグループ** (`mail::route`、Refs ippoan/alc-app#676): IT点呼・遠隔点呼 の着信と判定
-  (`mail::NOTICE_KINDS`) と毎朝の判定待ちのまとめは **「点呼通知」** (件名「【点呼通知】」。テナントには空で始まり、宛先を入れるまで
-  誰にも届かない)、ほかは「点呼の異常」。どちらもグループが無いテナントには送らない。
+- **点呼のメールの宛先は種類で 4 つのグループ** (`mail::route`・`mail::GROUPS`、Refs ippoan/alc-app#676・#1088): IT点呼・遠隔点呼 の着信と判定
+  (`mail::NOTICE_KINDS`) と毎朝の判定待ちのまとめは **「IT点呼通知」** (件名「【IT点呼通知】」。テナントには空で始まり、宛先を入れるまで
+  誰にも届かない)、点呼の完了 (`tenko_completed`) は「通常点呼通知」、機器故障 (`equipment_failure`) は「機器故障」、
+  ほか (取消・安全運転の判定の不合格を含む) は「点呼の異常」。どれもグループが無いテナントには送らない。
 - **点呼の異常のメール** (`mail.rs`、Refs ippoan/alc-app#676): 中断・日常点検の NG (fire の控え。worker が応答の後に `notify_all`) と
   遅延 (`overdue::run` が CLAIM で印を付けた予定だけ) を、notify のグループ「点呼の異常」の宛先へ 1 人 1 通。送り手は `send_email` の
   binding `ANOMALY_EMAIL` (destination_address 無し) と変数 `NOTIFY_EMAIL_FROM` (`src/mail.rs`)。遅延のテナントは
   `list_tenko_overdue_tenants()` (migration 212。webhook の設定の有無を見ない) で引く。ログは固定の語だけ。
-- **IT点呼・遠隔点呼 の判定待ちと判定のメール** (Refs ippoan/alc-app-s3#352・ippoan/alc-app#676。宛先はグループ「点呼通知」):
+- **IT点呼・遠隔点呼 の判定待ちと判定のメール** (Refs ippoan/alc-app-s3#352・ippoan/alc-app#676。宛先はグループ「IT点呼通知」):
   - 毎朝のまとめ (`it_pending.rs`): `[triggers]` の `"0 21 * * *"` (= 06:00 日本時間。`scheduled` が `it_pending::CRON` で分ける)。判定待ち =
     判定が空で、点呼方法 `IT点呼` (status は問わない。管理画面の判定待ちの一覧と同じ) か `遠隔点呼` の `judgment_pending`・dev の行を除く。
     各行に点呼の方法。テナントは `list_it_tenko_pending_tenants()` (migration 217、264 で遠隔点呼を足した) で引き、0 件のテナントには送らない。送った印は付けない (1 日 1 回の cron に任せる)。
@@ -77,7 +79,10 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
 - **止まった点呼の自動取消** (`stale.rs`、Refs ippoan/alc-app#676): 毎時の `scheduled` で **`overdue::run` の後に** `stale::run`。最後の動き
   (`updated_at`) から 60 分 (`STALE_MINUTES`) を過ぎ、status が completed・cancelled・interrupted・judgment_pending 以外で、消費した予定が
   無いか予定超過の通知済みのセッションを `cancelled` (`cancel_reason` = 放置のため取消、`completed_at`) にする。テナントは
-  `list_tenko_stale_tenants(int)` (migration 264) で引き、テナントごとの 1 つの transaction で本番の行 → dev の行の 2 文。メール・webhook は送らない。
+  `list_tenko_stale_tenants(int)` (migration 264) で引き、テナントごとの 1 つの transaction で本番の行 → dev の行の 2 文。
+  取消した本番のセッションごとに `tenko_cancelled` をメール (グループ「点呼の異常」) と webhook で送る (dev の行は送らない)。
+- **機器故障の記録** (`failures.rs`): 管理画面の `POST /tenko/equipment-failures` は記録の後に `equipment_failure` を控えに積み、
+  worker が応答の後に webhook とグループ「機器故障」へのメールで送る (dev端末の要求では積まない)。
 - **ダッシュボードの中断**: `interrupted_sessions` は「中断で終了」(`interrupt_closed_at`、migration 262) していないものだけ、
   `interrupt_closed_today` は今日「中断で終了」した数 (alc-app の画面が読む欄名。変えない)。
 - **点呼の事業者・受委託** (`companies.rs`・`consignments.rs`、`/api/tenko/companies`・`/api/tenko/consignments`、admin だけ。alc-migrations 214。Refs ippoan/alc-app#676):
@@ -96,7 +101,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
 - **IT点呼の席の運行管理者の交代の記録** (`seat_managers.rs`、`/api/tenko/seat-manager-changes`、alc-migrations 247。追記だけの表):
   POST は**運行管理者席の鍵だけ** (席 = auth-worker が付ける `X-Device-Id`。直前と同じ人なら書かない)、GET は **admin だけ**
   (営業所は読む時点の `tenko_office_devices` で引く)。dev端末の席の行は `dev = true` で残す (dev の軸の RLS は持たない)。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 32・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 4・offices_db 7・overdue_db 5・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 3・views_db 3)
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。
