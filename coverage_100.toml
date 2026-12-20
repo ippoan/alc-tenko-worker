@@ -125,3 +125,7 @@ path = "crates/tenko/src/measurement_marks.rs"
 # 携帯への電話の着信履歴 (tests/phone_calls_db.rs。電話の時の位置は tests/phone_book_db.rs)
 [[files]]
 path = "crates/tenko/src/phone_calls.rs"
+
+# 着信から LINE WORKS の人と社員を結び付ける (tests/phone_calls_db.rs)
+[[files]]
+path = "crates/tenko/src/phone_call_link.rs"

@@ -105,8 +105,8 @@ pub const NOTICE_GROUP: &str = "着信の名前なし";
 pub const MAX_NOTICE_LINES: usize = 20;
 
 #[derive(Deserialize)]
-struct Owners {
-    users: Vec<Owner>,
+pub(crate) struct Owners {
+    pub(crate) users: Vec<Owner>,
     /// 2 人以上が同じ番号 (送ったまま)。古い alc-lineworks の応答には無い
     shared: Option<Vec<String>>,
 }
@@ -123,11 +123,13 @@ impl Owners {
     }
 }
 
-/// 番号 (送ったまま) と、持ち主の LINE WORKS の userId
+/// 番号 (送ったまま) と、持ち主の LINE WORKS の userId・名前
 #[derive(Deserialize)]
-struct Owner {
-    number: String,
-    user_id: String,
+pub(crate) struct Owner {
+    pub(crate) number: String,
+    pub(crate) user_id: String,
+    /// 古い alc-lineworks の応答には無い
+    pub(crate) name: Option<String>,
 }
 
 /// 知らせる着信 1 件 (印を付けた行)
@@ -1053,7 +1055,7 @@ async fn link(state: &AppState, tenant_id: Uuid) {
 }
 
 /// 付いた・変わった行数。失敗はログに残して `None`
-async fn logged_link(state: &AppState, tenant_id: Uuid, all: bool) -> Option<u64> {
+pub(crate) async fn logged_link(state: &AppState, tenant_id: Uuid, all: bool) -> Option<u64> {
     match try_link(state, tenant_id, all).await {
         Ok(n) => return Some(n),
         Err(LinkError::Db(e)) => {
@@ -1173,7 +1175,7 @@ pub fn notice_text(mut calls: Vec<Unnamed>) -> String {
             .any(|c| c.lineworks_match.as_deref().unwrap_or("none") == found)
     };
     if any("one") {
-        text.push_str("\n管理画面の「血圧の通知」で社員と結び付けると、名前が付きます");
+        text.push_str("\n着信履歴の「社員と結び付ける」で社員を選ぶと、名前が付きます");
     }
     if any("many") {
         text.push_str("\nLINE WORKS の番号を 1 人だけに直すと、社員と結び付けられます");
@@ -1197,7 +1199,7 @@ async fn ask(
         .await
 }
 
-async fn ask_owners(
+pub(crate) async fn ask_owners(
     state: &AppState,
     tenant_id: Uuid,
     numbers: Vec<String>,
