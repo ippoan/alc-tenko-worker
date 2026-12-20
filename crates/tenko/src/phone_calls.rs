@@ -7,7 +7,7 @@
 //!   "caller_number", "caller_name", "memo", "started_at", "answered_at", "ended_at", "dev",
 //!   "employee_id", "employee_name", "employee_code", "employee_department", "book_name", "tenko_kinds",
 //!   "position": {"at", "address", "speed", "vehicle_name"} | null}],
-//!   "phones": [{"phone_mac", "name"}]}`。`from` 以上・`to` 未満 (RFC 3339)、`limit` は既定 200・上限 1000
+//!   "phones": [{"phone_mac", "name"}], "dtako_updated_at": デジタコの位置の記録の一番新しい時刻 | null}`。`from` 以上・`to` 未満 (RFC 3339)、`limit` は既定 200・上限 1000
 //! - `PUT /tenko/phone-calls/{id}` — 自動の行。id は画面が着信ごとに決め、鳴り始め・番号が分かった・出た・終わったのたびに
 //!   同じ id で送る。本文 `{"phone_mac", "started_at", "caller_number"?, "answered_at"?, "ended_at"?}`。
 //!   後から分かった値だけを足し、**一度入った値と、人が書いた名前・メモは変えない** (送り直し・順番の前後で壊れない)
@@ -38,7 +38,7 @@
 //!
 //! デジタコの今の位置の記録 (`alc_api.dtakologs`。読むだけ) から、乗務員名の頭の `(社員番号)` で結び付ける ([`logs`])。一覧は前後 15 分で
 //! 一番近い 1 行。着信には残さないので、記録の在る 7 日以内の着信だけ。社員の決まっていない・社員番号の無い着信には無い。
-//! 一覧で引けなくても、一覧は返す (`position` は null)。
+//! 一覧で引けなくても、一覧は返す (`position`・`dtako_updated_at` は null)。
 //!
 //! ## 名前の付かない着信の知らせ (`name_notified_at`、alc-migrations 277)
 //!
@@ -230,6 +230,7 @@ pub struct Point {
     pub address: Option<String>,
     /// km/h
     pub speed: f32,
+    /// 運転・休憩 など (`all_state` の列。`state` の列ではない)
     pub state: Option<String>,
     pub vehicle_name: String,
 }
@@ -257,6 +258,8 @@ pub struct Phone {
 pub struct CallList {
     pub calls: Vec<Call>,
     pub phones: Vec<Phone>,
+    /// デジタコの位置の記録の一番新しい時刻
+    pub dtako_updated_at: Option<DateTime<Utc>>,
 }
 
 impl TxOutput for CallList {}
@@ -377,13 +380,17 @@ pub mod sql {
            AND ($3::timestamptz IS NULL OR c.started_at < $3) \
          ORDER BY c.started_at DESC, c.id DESC LIMIT $4"
     );
+    /// 位置の記録の一番新しい時刻 (索引の端の 1 行)。GPS の無い行の `2020-01-01…` は数えない
+    pub const LOGS_UPDATED: &str = "SELECT data_date_time FROM alc_api.dtakologs \
+         WHERE tenant_id = $1 AND data_date_time >= '2020-01-02' \
+         ORDER BY data_date_time DESC LIMIT 1";
     /// 1 件の着信の鳴り始めと、社員番号
     pub const CALLER: &str = "SELECT c.started_at, e.code FROM alc_api.phone_calls c \
          LEFT JOIN alc_api.employees e ON e.tenant_id = c.tenant_id AND e.id = c.employee_id \
          WHERE c.tenant_id = $1 AND c.id = $2 AND c.deleted_at IS NULL";
     /// 位置の記録。$2 = 社員番号、$3・$4 = 時刻の範囲。`data_date_time` は文字列の列なので、索引が効くよう同じ形の文字列で比べる
     pub const LOGS: &str = "SELECT w.n, l.data_date_time, l.gps_latitude, l.gps_longitude, \
-           NULLIF(concat(l.address_disp_p, l.address_disp_c), ''), l.speed, l.state, l.vehicle_name \
+           NULLIF(concat(l.address_disp_p, l.address_disp_c), ''), l.speed, NULLIF(l.all_state, ''), l.vehicle_name \
          FROM unnest($2::text[], $3::text[], $4::text[]) WITH ORDINALITY AS w(code, t0, t1, n) \
          JOIN alc_api.dtakologs l ON l.tenant_id = $1 \
            AND l.data_date_time >= w.t0 AND l.data_date_time <= w.t1 \
@@ -544,7 +551,11 @@ pub async fn list(
                     name: r.get(1),
                 })
                 .collect();
-            Ok(CallList { calls, phones })
+            Ok(CallList {
+                calls,
+                phones,
+                dtako_updated_at: None,
+            })
         })
     })
     .await
@@ -590,6 +601,20 @@ async fn logs(pg: &mut PgClient, tenant_id: Uuid, windows: Vec<Window>) -> Resul
                     Some(Log(r.get::<_, i64>(0) as usize - 1, point))
                 })
                 .collect())
+        })
+    })
+    .await
+}
+
+/// デジタコの位置の記録の一番新しい時刻
+async fn logs_updated(pg: &mut PgClient, tenant_id: Uuid) -> Result<Option<DateTime<Utc>>, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let row = tx
+                .query_typed_opt(sql::LOGS_UPDATED, &[(&tenant_id, Type::UUID)])
+                .await?;
+            let at = row.and_then(|r| DateTime::parse_from_rfc3339(r.get(0)).ok());
+            Ok(at.map(|at| at.to_utc()))
         })
     })
     .await
@@ -1153,6 +1178,12 @@ async fn list_handler(
     };
     if let Err(e) = add_positions(&mut pg, tenant_id, &mut got.calls, now(&state)).await {
         state.db_fail("phone call position", &e);
+    }
+    match logs_updated(&mut pg, tenant_id).await {
+        Ok(at) => got.dtako_updated_at = at,
+        Err(e) => {
+            state.db_fail("phone call dtako updated", &e);
+        }
     }
     Ok(Json(got).into_response())
 }

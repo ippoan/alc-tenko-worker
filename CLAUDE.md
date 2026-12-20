@@ -116,7 +116,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   **電話の時の位置** (一覧の `position`・`/{id}/positions`): `dtakologs` を読むだけで、着信に残さない (7 日以内だけ)。乗務員名の頭の `(社員番号)` で引く。
   `data_date_time` は TEXT なので、索引が効くよう **`::timestamptz` で列を包まず**同じ形の文字列で比べる (文を変えたら `alc_api_rt` の `EXPLAIN` で
   Index Cond に上限と下限が出るのを確かめる)。一覧で引けなくても一覧は返す。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・phone_book_db 7・phone_calls_db 14・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 14・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。

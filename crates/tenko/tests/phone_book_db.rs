@@ -258,8 +258,8 @@ async fn log(t: Uuid, at: &str, vehicle: i32, driver: &str, (lat, lng): (f64, f6
         .await
         .execute(
             "INSERT INTO alc_api.dtakologs (tenant_id, data_date_time, vehicle_cd, driver_name, \
-               gps_latitude, gps_longitude, speed, vehicle_name, state, address_disp_p, address_disp_c) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '走行', $9, $10)",
+               gps_latitude, gps_longitude, speed, vehicle_name, state, all_state, address_disp_p, address_disp_c) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '別の列', $11, $9, $10)",
             &[
                 &t,
                 &format!("2026-{at}+09:00"),
@@ -271,6 +271,7 @@ async fn log(t: Uuid, at: &str, vehicle: i32, driver: &str, (lat, lng): (f64, f6
                 &format!("車両{vehicle}"),
                 &gps.then_some("架空県"),
                 &gps.then_some("架空市"),
+                &if gps { "運転" } else { "" },
             ],
         )
         .await
@@ -332,12 +333,13 @@ async fn calls_carry_the_nearest_position_of_the_driver() {
     let got = points(nine).await;
     let speeds: Vec<_> = got.iter().map(|p| p["speed"].as_f64().unwrap()).collect();
     assert_eq!(speeds, [2.0, 52.5, 3.0, 0.0]);
+    assert_eq!(got[0]["state"], "運転");
     assert!((got[0]["latitude"].as_f64().unwrap() - 32.261_125).abs() < 1e-9);
     assert_eq!(
         got[3],
         json!({
             "at": "2026-10-28T01:00:00Z", "latitude": null, "longitude": null, "address": null,
-            "speed": 0.0, "state": "走行", "vehicle_name": "車両2",
+            "speed": 0.0, "state": null, "vehicle_name": "車両2",
         })
     );
 
@@ -378,6 +380,34 @@ async fn calls_carry_the_nearest_position_of_the_driver() {
 }
 
 #[tokio::test]
+async fn the_list_tells_when_the_logs_were_updated() {
+    let app = app().await;
+    let t = tenant().await;
+    let updated = || async {
+        let got = send(&app, t, "GET", CALLS, None).await;
+        assert_eq!(got.status, 200);
+        got.json()["dtako_updated_at"].clone()
+    };
+    assert_eq!(updated().await, Value::Null);
+    // 日時の無い行だけ
+    admin()
+        .await
+        .execute(
+            "INSERT INTO alc_api.dtakologs (tenant_id, data_date_time, vehicle_cd) \
+             VALUES ($1, '2020-01-01T00:00:00+09:00', 1)",
+            &[&t],
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated().await, Value::Null);
+    log(t, "10-28T10:20:00", 1, "", HERE, 0.0).await;
+    log(t, "10-28T10:10:00", 2, "", HERE, 0.0).await;
+    log(tenant().await, "10-28T10:30:00", 1, "", HERE, 0.0).await;
+    assert_eq!(updated().await, "2026-10-28T01:20:00Z");
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
 async fn failures_use_fixed_words_and_keep_the_list() {
     let t = tenant().await;
     let driver = coded_employee(t, Some("12")).await;
@@ -393,6 +423,8 @@ async fn failures_use_fixed_words_and_keep_the_list() {
             "{line}"
         );
     };
+    failed("phone call dtako updated");
+    app.logs.lock().unwrap().pop();
     failed("phone call position");
     let body = json!({ "number": "0311111111", "name": "架空" });
     for (method, u, b, stage) in [
