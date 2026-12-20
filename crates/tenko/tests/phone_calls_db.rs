@@ -8,9 +8,11 @@ use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use support::{
     admin, app, assert_logs_clean, broken_client, build, build_with, call_with, client_as,
-    employee, rt_client, tenant, App, Got, READ_ONLY_ROLE,
+    employee, notify_group, rt_client, tenant, App, Got, READ_ONLY_ROLE,
 };
-use tenko::phone_calls::PhoneOwners;
+use tenko::phone_calls::{
+    notice_text, PhoneOwners, Unnamed, BY_PHONE_PATH, MESSAGES_PATH, NOTICE_GROUP,
+};
 use uuid::Uuid;
 
 const CALLS: &str = "/api/tenko/phone-calls";
@@ -500,15 +502,48 @@ async fn db_failures_are_500_with_fixed_words() {
 
 type Answer = Result<(u16, Vec<u8>), &'static str>;
 
-/// 偽の LINE WORKS: 聞かれた番号を控え、決めた応答を返す
+/// 偽の LINE WORKS: 聞かれた番号・送られた知らせを控え、決めた応答を返す
 struct FakeOwners {
     asked: Mutex<Vec<Value>>,
     answer: Mutex<Answer>,
+    /// 届いた知らせ (宛先, 本文)
+    sent: Mutex<Vec<(String, String)>>,
+    /// 知らせが届かない宛先と、その応答
+    refuse: Mutex<Vec<(&'static str, Answer)>>,
+}
+
+impl FakeOwners {
+    fn take_sent(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.sent.lock().unwrap())
+    }
+
+    fn message(&self, body: &Value) -> Answer {
+        let to = body["to"]["user_id"].as_str().unwrap();
+        let text = body["content"]["text"].as_str().unwrap();
+        assert_eq!(
+            *body,
+            json!({ "to": { "user_id": to }, "content": { "type": "text", "text": text } })
+        );
+        let refuse = self.refuse.lock().unwrap();
+        if let Some((_, answer)) = refuse.iter().find(|(id, _)| *id == to) {
+            return answer.clone();
+        }
+        self.sent
+            .lock()
+            .unwrap()
+            .push((to.to_owned(), text.to_owned()));
+        Ok((204, Vec::new()))
+    }
 }
 
 impl PhoneOwners for FakeOwners {
-    fn post(&self, _tenant: String, body: String) -> BoxFuture<'_, Answer> {
+    fn post(&self, _tenant: String, path: &'static str, body: String) -> BoxFuture<'_, Answer> {
         let mut asked: Value = serde_json::from_str(&body).unwrap();
+        if path == MESSAGES_PATH {
+            let answer = self.message(&asked);
+            return Box::pin(async move { answer });
+        }
+        assert_eq!(path, BY_PHONE_PATH);
         let numbers = asked["numbers"].as_array_mut().unwrap();
         numbers.sort_by_key(|n| n.to_string());
         self.asked.lock().unwrap().push(asked["numbers"].take());
@@ -529,6 +564,8 @@ async fn app_with_owners(answer: Answer) -> (App, Arc<FakeOwners>) {
     let fake = Arc::new(FakeOwners {
         asked: Mutex::default(),
         answer: Mutex::new(answer),
+        sent: Mutex::default(),
+        refuse: Mutex::default(),
     });
     let app = build_with(rt_client().await, None, Some(fake.clone()));
     (app, fake)
@@ -782,5 +819,271 @@ async fn link_failures_keep_the_call_and_are_retried() {
     assert_eq!(
         app.logs(),
         ["tenko: phone call link failed: lineworks (no binding)"]
+    );
+}
+
+/// 「着信の名前なし」のグループに、LINE WORKS の宛先を入れる
+async fn notice_member(t: Uuid, group: Uuid, user_id: &str, enabled: bool) {
+    admin()
+        .await
+        .execute(
+            "WITH r AS (INSERT INTO alc_api.notify_recipients (tenant_id, name, provider, lineworks_user_id, enabled) \
+               VALUES ($1, '受信者', 'lineworks', $2, $3) RETURNING id) \
+             INSERT INTO alc_api.notify_recipient_groups (group_id, recipient_id) SELECT $4, id FROM r",
+            &[&t, &user_id, &enabled, &group],
+        )
+        .await
+        .unwrap();
+}
+
+/// 知らせた印の付いた行の数
+async fn marked(t: Uuid) -> i64 {
+    admin()
+        .await
+        .query_one(
+            "SELECT count(*) FROM alc_api.phone_calls WHERE tenant_id = $1 AND name_notified_at IS NOT NULL",
+            &[&t],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// 手入力の着信 (id)
+async fn post_call(app: &App, t: Uuid, body: Value) -> String {
+    let got = send(app, t, "POST", CALLS, Some(body)).await;
+    assert_eq!(got.status, 201);
+    got.json()["id"].as_str().unwrap().to_owned()
+}
+
+fn notice(lines: &str) -> String {
+    format!("【名前の付かない着信】\n{lines}\n管理画面の「血圧の通知」で社員と結び付けると、名前が付きます")
+}
+
+#[test]
+fn notice_lists_up_to_20_numbers() {
+    // 番号 i は i 分の着信。どの番号にも、もっと古い着信がもう 1 件ある (件数には数えない)
+    let text = |n: u32| {
+        let call = |i: u32, at: String| Unnamed {
+            id: Uuid::new_v4(),
+            number: format!("0900000{i:04}"),
+            started_at: at.parse().unwrap(),
+            phone: None,
+        };
+        notice_text(
+            (1..=n)
+                .flat_map(|i| [call(i, at(0)), call(i, at(i))])
+                .collect(),
+        )
+    };
+    let lines = |from: u32, to: u32| {
+        (from..=to)
+            .rev()
+            .map(|i| format!("12/01 10:{i:02} 0900000{i:04}\n"))
+            .collect::<String>()
+    };
+    assert_eq!(text(20), notice(&lines(1, 20)));
+    assert_eq!(text(21), notice(&format!("{}ほか 1 件\n", lines(2, 21))));
+}
+
+#[tokio::test]
+async fn unnamed_numbers_are_noticed_once() {
+    let (app, fake) = app_with_owners(owners(&[(A, "u-a"), (B, "u-b")])).await;
+    let t = tenant().await;
+    let phone = format!("/api/tenko/phone-call-phones/{MAC}");
+    let name = json!({ "name": "架空 本社" });
+    assert_eq!(send(&app, t, "PUT", &phone, Some(name)).await.status, 204);
+    let history = |calls: Value| {
+        let body = json!({ "phone_mac": MAC, "calls": calls });
+        send(
+            &app,
+            t,
+            "POST",
+            "/api/tenko/phone-calls/history",
+            Some(body),
+        )
+    };
+
+    // グループが無い・使える宛先が居ない間は、送らず印も付けない
+    let first = json!([{ "started_at": at(0), "caller_number": A, "answered": true }]);
+    assert_eq!(history(first).await.status, 200);
+    let group = notify_group(t, NOTICE_GROUP).await;
+    notice_member(t, group, "u-off", false).await;
+    // 別のテナントの同じ名前のグループの人には送らない
+    let other = tenant().await;
+    notice_member(other, notify_group(other, NOTICE_GROUP).await, "u-x", true).await;
+    let second = json!([{ "started_at": at(10), "caller_number": A, "answered": true }]);
+    assert_eq!(history(second).await.status, 200);
+    assert!(fake.take_sent().is_empty());
+    assert_eq!(marked(t).await, 0);
+
+    // 宛先が入った: 番号ごとに一番新しい着信を 1 行にした 1 通を、1 人ずつに。前の着信にも印が付く
+    notice_member(t, group, "u-boss", true).await;
+    notice_member(t, group, "u-sub", true).await;
+    let third = json!([
+        { "started_at": at(20), "caller_number": A, "answered": false },
+        { "started_at": at(30), "caller_number": B, "answered": false },
+        // 持ち主が LINE WORKS に居ない
+        { "started_at": at(40), "caller_number": "0300000000", "answered": false },
+    ]);
+    assert_eq!(history(third).await.status, 200);
+    let text = notice(&format!(
+        "12/01 10:30 架空 本社 {B}\n12/01 10:20 架空 本社 {A}\n"
+    ));
+    assert_eq!(
+        fake.take_sent(),
+        [
+            ("u-boss".to_owned(), text.clone()),
+            ("u-sub".to_owned(), text)
+        ]
+    );
+    assert_eq!(marked(t).await, 4);
+
+    // 同じ番号は 2 回知らせない。別の番号は知らせる (携帯の名前が無ければ時刻と番号だけ)
+    const C: &str = "07000000003";
+    *fake.answer.lock().unwrap() = owners(&[(A, "u-a"), (B, "u-b"), (C, "u-c")]);
+    post_call(&app, t, json!({ "started_at": at(50), "caller_number": A })).await;
+    assert!(fake.take_sent().is_empty());
+    post_call(&app, t, json!({ "started_at": at(51), "caller_number": C })).await;
+    let sent = fake.take_sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].1, notice(&format!("12/01 10:51 {C}\n")));
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn linked_named_and_dev_calls_are_not_noticed() {
+    let (app, fake) = app_with_owners(owners(&[(A, "u-a"), (B, "u-b")])).await;
+    let t = tenant().await;
+    notice_member(t, notify_group(t, NOTICE_GROUP).await, "u-boss", true).await;
+
+    // 社員と結び付いた人。7 日より前に足した、社員の付いていない行が残っていても知らせない
+    linked_employee(t, "架空 太郎", "u-a").await;
+    admin()
+        .await
+        .execute(
+            "INSERT INTO alc_api.phone_calls (tenant_id, source, caller_number, started_at, created_at) \
+             VALUES ($1, 'manual', $2, now() - interval '8 days', now() - interval '8 days')",
+            &[&t, &A],
+        )
+        .await
+        .unwrap();
+    post_call(&app, t, json!({ "started_at": at(0), "caller_number": A })).await;
+
+    // 人が名前を書いた番号は、次の着信でも知らせない
+    let named = json!({ "started_at": at(1), "caller_number": B, "caller_name": "架空 商店" });
+    let id = post_call(&app, t, named).await;
+    post_call(&app, t, json!({ "started_at": at(2), "caller_number": B })).await;
+    assert!(fake.take_sent().is_empty());
+
+    // dev の着信では知らせない。名前の行が消え、本番の着信が来れば知らせる
+    let uri = format!("{CALLS}/{id}");
+    assert_eq!(send(&app, t, "DELETE", &uri, None).await.status, 204);
+    let other = tenant().await;
+    notice_member(
+        other,
+        notify_group(other, NOTICE_GROUP).await,
+        "u-dev",
+        true,
+    )
+    .await;
+    let dev = json!({ "started_at": at(3), "caller_number": B });
+    let got = call_with(&app, "POST", CALLS, Some(other), DEV_SEAT, Some(dev)).await;
+    assert_eq!(got.status, 201);
+    assert!(fake.take_sent().is_empty());
+    assert_eq!((marked(t).await, marked(other).await), (0, 0));
+    post_call(&app, t, json!({ "started_at": at(4), "caller_number": B })).await;
+    assert_eq!(
+        fake.take_sent(),
+        [("u-boss".to_owned(), notice(&format!("12/01 10:04 {B}\n")))]
+    );
+
+    // 社員を削除したら、その人は結び付いていない
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.employees SET deleted_at = now() WHERE tenant_id = $1",
+            &[&t],
+        )
+        .await
+        .unwrap();
+    post_call(&app, t, json!({ "started_at": at(5), "caller_number": A })).await;
+    assert_eq!(fake.take_sent().len(), 1);
+}
+
+#[tokio::test]
+async fn failed_notices_are_retried_and_renumbering_clears_the_mark() {
+    let (app, fake) = app_with_owners(owners(&[(A, "u-a"), (B, "u-b")])).await;
+    let t = tenant().await;
+    let group = notify_group(t, NOTICE_GROUP).await;
+    notice_member(t, group, "u-boss", true).await;
+    notice_member(t, group, "u-sub", true).await;
+    let call = |min: u32, number: &str| json!({ "started_at": at(min), "caller_number": number });
+
+    // 全員に届かなければ印を外す。着信の記録は成功のまま
+    *fake.refuse.lock().unwrap() = vec![
+        ("u-boss", Err("fetch")),
+        ("u-sub", Ok((502, b"secret".to_vec()))),
+    ];
+    let id = post_call(&app, t, call(0, A)).await;
+    assert_eq!(
+        app.logs(),
+        [
+            "tenko: phone call notice failed: lineworks (fetch)",
+            "tenko: phone call notice failed: lineworks (status)"
+        ]
+    );
+    assert_eq!(marked(t).await, 0);
+    // 次の着信で送り直す。1 人に届けば知らせたことにする
+    fake.refuse.lock().unwrap().pop();
+    post_call(&app, t, call(1, A)).await;
+    let sent = fake.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "u-sub");
+    assert_eq!(marked(t).await, 2);
+    fake.refuse.lock().unwrap().clear();
+
+    // 手入力の番号を変えたら印が外れ、新しい番号として知らせる。名前・メモだけの書き直しでは外れない
+    let uri = format!("{CALLS}/{id}");
+    let patch = |body: Value| send(&app, t, "PATCH", &uri, Some(body));
+    let mut memo = call(0, A);
+    memo["memo"] = json!("用件");
+    assert_eq!(patch(memo).await.status, 204);
+    assert_eq!(marked(t).await, 2);
+    assert!(fake.take_sent().is_empty());
+    assert_eq!(patch(call(0, "0300000000")).await.status, 204);
+    assert_eq!(marked(t).await, 1);
+    assert!(fake.take_sent().is_empty());
+    assert_eq!(patch(call(0, B)).await.status, 204);
+    assert_eq!(marked(t).await, 2);
+    assert_eq!(fake.take_sent().len(), 2);
+
+    // DB の失敗 (この番号だけ印を付けられなくする) でも、着信は残る
+    const STUCK: &str = "08099999999";
+    admin()
+        .await
+        .batch_execute(&format!(
+            "ALTER TABLE alc_api.phone_calls ADD CONSTRAINT test_stuck_notice \
+             CHECK (caller_number <> '{STUCK}' OR name_notified_at IS NULL) NOT VALID"
+        ))
+        .await
+        .unwrap();
+    *fake.answer.lock().unwrap() = owners(&[(STUCK, "u-c")]);
+    post_call(&app, t, call(2, STUCK)).await;
+    let log = app.logs().pop().unwrap();
+    assert!(
+        log.starts_with("tenko: phone call notice failed: db ("),
+        "{log}"
+    );
+    assert!(fake.take_sent().is_empty());
+    assert_logs_clean(
+        &app,
+        &[
+            A.to_owned(),
+            STUCK.to_owned(),
+            "u-boss".to_owned(),
+            "secret".to_owned(),
+            t.to_string(),
+        ],
     );
 }
