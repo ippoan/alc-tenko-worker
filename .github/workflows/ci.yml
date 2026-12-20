@@ -109,7 +109,7 @@ jobs:
           awk '/Running tests\/phone_book_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \
             | grep -Eq '^test result: ok\. 8 passed; 0 failed; 0 ignored'
           awk '/Running tests\/phone_calls_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \
-            | grep -Eq '^test result: ok\. 15 passed; 0 failed; 0 ignored'
+            | grep -Eq '^test result: ok\. 17 passed; 0 failed; 0 ignored'
           awk '/Running tests\/records_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \
             | grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored'
           awk '/Running tests\/schedules_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \

@@ -107,6 +107,8 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   **かけてきた社員** (`employee_id`、alc-migrations 276) は、番号が新しく入った書き込みの後に `link` が引く: Service Binding `ALC_LINEWORKS` の
   by-phone (番号 → LINE WORKS の userId) → `bp_notify_settings` → 社員。社員の番号をこの DB に写さない。引けなくても記録は失敗にしない。結び付きを変えた直後 (10 分) は、
   着信が増えない履歴の取得でも引き直す。
+  **番号が LINE WORKS に在ったか** (`lineworks_match`、alc-migrations 281): 引くたびに、引いた番号の着信の全部に `none`・`one`・`many` (2 人以上が同じ番号) を残す。userId は残さない。
+  引けなかった回・`shared` の無い古い応答で分からない番号は変えない。番号の書き直し・削除で NULL に戻す。
   **名前の付かない着信の知らせ** (`name_notified_at`、alc-migrations 277): 番号が在るのに社員と結び付かなかった着信 (LINE WORKS に無い番号も) を、`notify_unlinked` が
   notify のグループ「着信の名前なし」の人へ LINE WORKS で知らせる (同じ `ALC_LINEWORKS` の messages)。**着信 1 件につき 1 回。同じ番号でも着信のたび** (先に印 → 送信 → 全員に
   失敗したら印を外す)。足してから 7 日以内だけ。1 通に 20 件まで (超えた分は「ほか N 件」。印は付く)。グループ・宛先が無ければ印も付けない。人が名前を書いた番号・電話帳に在る番号・番号の無い着信・dev の行は知らせない。宛先の id は repo に書かない。
@@ -122,7 +124,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   人が付けた始業・中間・終業だけを残す (自動では付けない)。**旧検知機のアルコールの値を受けない・残さない** (本文の知らない欄は 400、`ref` は社員番号と時刻だけ)。着信の表には混ぜない。
   dev の軸の RLS は持たず、`dev` の列で分ける (dev端末は本番の印を変えられない)。車両は `dtakologs` からその日の一番近い 1 行を SQL の中で選び、残さない。乗務員の当て方
   (`driver_matches!`)・日数・時刻の形は `phone_calls.rs` と共用。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・measurement_marks_db 5・office_short_names_db 3・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 15・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・measurement_marks_db 5・office_short_names_db 3・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 17・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。
