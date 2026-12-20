@@ -35,9 +35,10 @@ enabled = true
 # 定時実行 (src/lib.rs の scheduled が cron の式で分ける)。本番だけ。
 # - "0 * * * *" 予定超過の確認 (crates/tenko の overdue、W7c)。毎時 0 分 (21:00 UTC は下の式と別々に呼ばれる)
 # - "0 21 * * *" IT点呼 の判定待ちのまとめ (crates/tenko の it_pending)。毎日 21:00 UTC = 06:00 日本時間
+# - "0 22 * * *" 未登録の番号の着信のまとめ (crates/tenko の phone_digest)。毎日 22:00 UTC = 07:00 日本時間 (土日祝は送らない)
 # triggers は env に継承されるので、env.staging / env.local では crons = [] で止める (scripts/check-exposure.sh が検査する)
 [triggers]
-crons = ["0 * * * *", "0 21 * * *"]
+crons = ["0 * * * *", "0 21 * * *", "0 22 * * *"]
 
 # 本番の DB: Cloudflare Hyperdrive の binding TENKO_HYPERDRIVE (src/db.rs)。設定は実行用ロールのもの 1 つを
 # 複数の worker で共有する (worker ごとに作らない。id は ippoan/alc-trouble-worker と同じ)。

@@ -8,7 +8,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use support::{
     admin, app, assert_logs_clean, broken_client, build, build_with, call_with, client_as,
-    employee, notify_group, rt_client, tenant, App, Got, READ_ONLY_ROLE,
+    employee, function_only_client, notify_group, rt_client, tenant, App, Got, READ_ONLY_ROLE,
 };
 use tenko::phone_calls::{
     notice_text, PhoneOwners, Unnamed, BY_PHONE_PATH, MESSAGES_PATH, NOTICE_GROUP,
@@ -887,6 +887,7 @@ fn notice_lists_up_to_20_calls() {
             started_at: at(i).parse().unwrap(),
             phone: None,
             lineworks_match: None,
+            count: 1,
         };
         notice_text((1..=n).map(call).collect())
     };
@@ -1317,6 +1318,142 @@ async fn shared_numbers_are_noticed_as_such_even_if_the_match_is_not_saved() {
     let logs = app.logs();
     assert_eq!(logs.len(), 1);
     assert!(logs[0].starts_with("tenko: phone call lineworks match failed: db ("));
+}
+
+// ---- 平日の朝のまとめ ----
+
+/// 時刻を `now` にした状態 (まとめは `AppState` を受ける)
+fn digest_state(app: &App, fake: &Arc<FakeOwners>, now: &str) -> tenko::AppState {
+    let ms = now
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap()
+        .timestamp_millis();
+    let logs = app.logs.clone();
+    tenko::AppState {
+        pg: app.pg.clone(),
+        log: Arc::new(move |m: &str| logs.lock().unwrap().push(m.to_owned())),
+        clock: Arc::new(move || ms),
+        outbox: app.outbox.clone(),
+        files: None,
+        phone_owners: Some(fake.clone()),
+    }
+}
+
+/// 2026-12-21 (月) 07:00 日本時間
+const MONDAY: &str = "2026-12-20T22:00:00Z";
+
+#[tokio::test]
+async fn digest_lists_unregistered_calls_since_the_last_weekday() {
+    let (app, fake) = app_with_owners(owners_and_shared(&[(B, "u-b")], &[])).await;
+    let t = tenant().await;
+    const OUTSIDE: &str = "0300000000";
+    const BOOKED: &str = "0311112222";
+    linked_employee(t, "架空 太郎", "u-a").await;
+    let phone = format!("/api/tenko/phone-call-phones/{MAC}");
+    let name = json!({ "name": "架空 本社" });
+    assert_eq!(send(&app, t, "PUT", &phone, Some(name)).await.status, 204);
+    admin()
+        .await
+        .execute(
+            "INSERT INTO alc_api.phone_book (tenant_id, number, name) VALUES ($1, $2, '架空 商店')",
+            &[&t, &BOOKED],
+        )
+        .await
+        .unwrap();
+    let call = |at: &str, number: Option<&str>| json!({ "started_at": at, "phone_mac": MAC, "caller_number": number });
+    for (at, number) in [
+        ("2026-12-17T14:59:59Z", Some("0399990001")), // 木 23:59:59
+        ("2026-12-17T15:00:00Z", Some(OUTSIDE)),      // 金 0:00
+        ("2026-12-19T01:00:00Z", Some(OUTSIDE)),      // 土
+        ("2026-12-20T14:59:59Z", Some(B)),            // 日 23:59:59
+        ("2026-12-20T15:00:00Z", Some("0399990002")), // 月 0:00
+        ("2026-12-19T02:00:00Z", Some(BOOKED)),
+        ("2026-12-19T03:00:00Z", None),
+    ] {
+        post_call(&app, t, call(at, number)).await;
+    }
+    let dev = call("2026-12-19T04:00:00Z", Some("0399990003"));
+    let got = call_with(&app, "POST", CALLS, Some(t), DEV_SEAT, Some(dev)).await;
+    assert_eq!(got.status, 201);
+    let gone = post_call(&app, t, call("2026-12-19T05:00:00Z", Some("0399990004"))).await;
+    let uri = format!("{CALLS}/{gone}");
+    assert_eq!(send(&app, t, "DELETE", &uri, None).await.status, 204);
+    *fake.answer.lock().unwrap() = owners(&[(A, "u-a")]);
+    post_call(&app, t, call("2026-12-19T06:00:00Z", Some(A))).await;
+
+    // 宛先が無ければ送らない。宛先だけ在って着信の無いテナントにも送らない
+    tenko::phone_digest::run(&digest_state(&app, &fake, MONDAY)).await;
+    let quiet = tenant().await;
+    notice_member(
+        quiet,
+        notify_group(quiet, NOTICE_GROUP).await,
+        "u-quiet",
+        true,
+    )
+    .await;
+    let group = notify_group(t, NOTICE_GROUP).await;
+    notice_member(t, group, "u-boss", true).await;
+    notice_member(t, group, "u-sub", true).await;
+    assert!(fake.take_sent().is_empty());
+
+    // 土日祝は送らない (12/20 = 日)
+    let sunday = digest_state(&app, &fake, "2026-12-19T22:00:00Z");
+    assert_eq!(tenko::phone_digest::run(&sunday).await, 0);
+    assert!(fake.take_sent().is_empty());
+
+    // 月曜は金・土・日の分。番号ごとに 1 行。知らせた印は付けない
+    let monday = digest_state(&app, &fake, MONDAY);
+    assert!(tenko::phone_digest::run(&monday).await >= 1);
+    let text = format!(
+        "【未登録の番号の着信】12/18〜12/20\n\
+         12/20 23:59 架空 本社 {B} {IN}\n\
+         12/19 10:00 架空 本社 {OUTSIDE} 2 回 {OUT}\n{TO_LINK}{TO_BOOK}"
+    );
+    // 並んで走るほかのテストのテナントの分は見ない
+    let mine = |sent: Vec<(String, String)>| {
+        sent.into_iter()
+            .filter(|(_, text)| text.contains("12/18〜12/20"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        mine(fake.take_sent()),
+        [
+            ("u-boss".to_owned(), text.clone()),
+            ("u-sub".to_owned(), text)
+        ]
+    );
+    assert_eq!(marked(t).await, 0);
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn digest_logs_db_failures_and_goes_on() {
+    let (_, fake) = app_with_owners(owners(&[])).await;
+    tenant().await;
+    // テナントの一覧が引けない
+    let broken = build(broken_client().await);
+    let state = digest_state(&broken, &fake, MONDAY);
+    assert_eq!(tenko::phone_digest::run(&state).await, 0);
+    let logs = broken.logs();
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0].starts_with("tenko: phone digest tenants failed: db ("));
+    // テナントの一覧だけ読めるロール: テナントごとの読みが失敗しても止まらない
+    const ROLE: &str = "tenko_test_tenants_only";
+    function_only_client(ROLE, "list_it_tenko_pending_tenants()").await;
+    admin()
+        .await
+        .batch_execute(&format!("GRANT SELECT ON alc_api.tenants TO {ROLE}"))
+        .await
+        .unwrap();
+    let app = build(client_as(ROLE).await);
+    let state = digest_state(&app, &fake, MONDAY);
+    assert_eq!(tenko::phone_digest::run(&state).await, 0);
+    let logs = app.logs();
+    assert!(!logs.is_empty());
+    assert!(logs
+        .iter()
+        .all(|l| l.starts_with("tenko: phone digest failed: db (")));
+    assert!(fake.take_sent().is_empty());
 }
 
 // ---- 着信から、番号の持ち主と社員を結び付ける ----
