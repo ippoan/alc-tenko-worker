@@ -4,7 +4,8 @@
 //! ESP32 をつないでいない電話の分は、画面から手で足す。**どの口も運行管理者席の鍵と admin だけ** (ほかは 403)。
 //!
 //! - `GET /tenko/phone-calls?from=&to=&limit=` — 鳴り始めの新しい順。`{"calls": [{"id", "source", "phone_mac",
-//!   "caller_number", "caller_name", "memo", "started_at", "answered_at", "ended_at", "dev"}],
+//!   "caller_number", "caller_name", "memo", "started_at", "answered_at", "ended_at", "dev",
+//!   "employee_id", "employee_name", "employee_code"}],
 //!   "phones": [{"phone_mac", "name"}]}`。`from` 以上・`to` 未満 (RFC 3339)、`limit` は既定 200・上限 1000
 //! - `PUT /tenko/phone-calls/{id}` — 自動の行。id は画面が着信ごとに決め、鳴り始め・番号が分かった・出た・終わったのたびに
 //!   同じ id で送る。本文 `{"phone_mac", "started_at", "caller_number"?, "answered_at"?, "ended_at"?}`。
@@ -20,11 +21,20 @@
 //!   通話の長さは携帯から取れないので、出た着信は `ended_at` が無い
 //! - `PUT /tenko/phone-call-phones/{mac}` — 携帯の名前 `{"name"}`。空なら消す (204)
 //!
+//! ## かけてきた社員 (`employee_id`、alc-migrations 276)
+//!
+//! 番号が入った書き込みの後に、[`link`] が LINE WORKS のメンバーの番号 (ippoan/alc-lineworks-worker の by-phone の口) と、血圧の通知の
+//! 設定 (`bp_notify_settings`) の「社員 ⇔ LINE WORKS」で引いて残す。1 人に決まらなければ空のまま。社員の番号の一覧はこちらに写さない。
+//! 引けなくても着信の記録は失敗にせず、足してから 7 日以内の行は次の着信のときに引き直す。一度決まった社員は変えない
+//! (番号の持ち主が後で変わっても、過去の着信はそのまま)。着信を消す・手入力の番号を書き直すと、社員も消える。
+//!
 //! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_query`・`invalid_limit`・`invalid_phone`・`invalid_number`・
 //! `invalid_text` (名前 100 文字・メモ 2000 文字まで)・`invalid_time` (鳴り始め ≦ 出た ≦ 終わり)。
 //!
 //! dev端末 (`X-Device-Dev: 1`) の行は `dev = true` で残す。この表は dev の軸 (RLS) を持たない。
 //! 電話番号・名前・メモは個人情報なので、ログ・エラー応答は固定の語だけ。
+
+use std::sync::Arc;
 
 use alc_core_wasm::{AuthUser, DeviceDevSlot, TenantId};
 use alc_worker_db::{PgClient, TxOutput};
@@ -35,6 +45,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_postgres::types::Type;
@@ -43,6 +54,32 @@ use uuid::Uuid;
 
 use crate::filing::{error as status_error, is_admin};
 use crate::AppState;
+
+/// 番号の持ち主を引く口 (worker では Service Binding `ALC_LINEWORKS`、テストでは偽物)
+pub trait PhoneOwners: Send + Sync {
+    /// [`BY_PHONE_PATH`] へ `X-Tenant-ID` を付けて POST する。応答の (status, 本文)。届かなければ段の固定の語
+    fn post(
+        &self,
+        tenant_id: String,
+        body: String,
+    ) -> BoxFuture<'_, Result<(u16, Vec<u8>), &'static str>>;
+}
+
+pub type SharedPhoneOwners = Arc<dyn PhoneOwners>;
+
+pub const BY_PHONE_PATH: &str = "/api/internal/lineworks/users/by-phone";
+
+#[derive(Deserialize)]
+struct Owners {
+    users: Vec<Owner>,
+}
+
+/// 番号 (送ったまま) と、持ち主の LINE WORKS の userId
+#[derive(Deserialize)]
+struct Owner {
+    number: String,
+    user_id: String,
+}
 
 /// 一覧の既定の件数
 pub const DEFAULT_LIMIT: i64 = 200;
@@ -102,6 +139,9 @@ pub struct Call {
     pub answered_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
     pub dev: bool,
+    pub employee_id: Option<Uuid>,
+    pub employee_name: Option<String>,
+    pub employee_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -176,16 +216,23 @@ pub fn check(input: CallInput) -> Result<CallInput, &'static str> {
 }
 
 pub mod sql {
-    pub const LIST: &str = "SELECT id, source, phone_mac, caller_number, caller_name, memo, \
-         started_at, answered_at, ended_at, dev FROM alc_api.phone_calls \
-         WHERE tenant_id = $1 AND deleted_at IS NULL \
-           AND ($2::timestamptz IS NULL OR started_at >= $2) \
-           AND ($3::timestamptz IS NULL OR started_at < $3) \
-         ORDER BY started_at DESC, id DESC LIMIT $4";
+    /// 社員は、後から削除済みになっても紐づけ済みの行には名前を出す
+    pub const LIST: &str =
+        "SELECT c.id, c.source, c.phone_mac, c.caller_number, c.caller_name, c.memo, \
+         c.started_at, c.answered_at, c.ended_at, c.dev, c.employee_id, e.name, e.code \
+         FROM alc_api.phone_calls c \
+         LEFT JOIN alc_api.employees e ON e.tenant_id = c.tenant_id AND e.id = c.employee_id \
+         WHERE c.tenant_id = $1 AND c.deleted_at IS NULL \
+           AND ($2::timestamptz IS NULL OR c.started_at >= $2) \
+           AND ($3::timestamptz IS NULL OR c.started_at < $3) \
+         ORDER BY c.started_at DESC, c.id DESC LIMIT $4";
     pub const PHONES: &str = "SELECT phone_mac, name FROM alc_api.phone_call_phones \
          WHERE tenant_id = $1 ORDER BY name, phone_mac";
-    /// 自動の行: 無ければ足し、在れば空いている欄だけを埋める。時刻の前後が合わない値は入れない
-    pub const UPSERT_AUTO: &str = "INSERT INTO alc_api.phone_calls AS c \
+    /// 自動の行: 無ければ足し、在れば空いている欄だけを埋める。時刻の前後が合わない値は入れない。
+    /// 返すのは「この書き込みで番号が初めて入ったか」
+    pub const UPSERT_AUTO: &str = "WITH old AS (SELECT caller_number FROM alc_api.phone_calls \
+           WHERE tenant_id = $1 AND id = $2) \
+         INSERT INTO alc_api.phone_calls AS c \
          (id, tenant_id, source, phone_mac, caller_number, started_at, answered_at, ended_at, dev) \
          VALUES ($2, $1, 'auto', $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (id) DO UPDATE SET \
@@ -196,22 +243,28 @@ pub mod sql {
            ended_at = COALESCE(c.ended_at, GREATEST(EXCLUDED.ended_at, \
              CASE WHEN EXCLUDED.ended_at IS NOT NULL THEN GREATEST(c.started_at, c.answered_at) END)), \
            updated_at = now() \
-         WHERE c.tenant_id = $1 AND c.source = 'auto' AND c.deleted_at IS NULL";
+         WHERE c.tenant_id = $1 AND c.source = 'auto' AND c.deleted_at IS NULL \
+         RETURNING c.caller_number IS NOT NULL AND (SELECT caller_number FROM old) IS NULL";
     pub const INSERT_MANUAL: &str = "INSERT INTO alc_api.phone_calls \
          (tenant_id, source, phone_mac, caller_number, caller_name, memo, started_at, answered_at, ended_at, dev) \
          VALUES ($1, 'manual', $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id";
-    /// 書き直し。自動の行は名前とメモだけ
+    /// 書き直し。自動の行は名前とメモだけ。番号が変わったら社員を外す。返すのは「別の番号が入ったか」
     pub const EDIT: &str =
-        "UPDATE alc_api.phone_calls SET caller_name = $3, memo = $4, updated_at = now(), \
+        "WITH old AS (SELECT caller_number FROM alc_api.phone_calls WHERE tenant_id = $1 AND id = $2) \
+         UPDATE alc_api.phone_calls SET caller_name = $3, memo = $4, updated_at = now(), \
            phone_mac = CASE source WHEN 'manual' THEN $5 ELSE phone_mac END, \
            caller_number = CASE source WHEN 'manual' THEN $6 ELSE caller_number END, \
+           employee_id = CASE WHEN source = 'manual' AND caller_number IS DISTINCT FROM $6 \
+             THEN NULL ELSE employee_id END, \
            started_at = CASE source WHEN 'manual' THEN $7 ELSE started_at END, \
            answered_at = CASE source WHEN 'manual' THEN $8 ELSE answered_at END, \
            ended_at = CASE source WHEN 'manual' THEN $9 ELSE ended_at END \
-         WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL";
+         WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL \
+         RETURNING caller_number IS NOT NULL \
+           AND caller_number IS DISTINCT FROM (SELECT caller_number FROM old)";
     pub const DELETE: &str =
         "UPDATE alc_api.phone_calls SET deleted_at = now(), updated_at = now(), \
-           caller_number = NULL, caller_name = NULL, memo = NULL \
+           caller_number = NULL, caller_name = NULL, memo = NULL, employee_id = NULL \
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL";
     /// 携帯の履歴のうち、記録の無い着信だけを足す
     pub const ADD_HISTORY: &str = "INSERT INTO alc_api.phone_calls \
@@ -222,6 +275,17 @@ pub mod sql {
          WHERE NOT EXISTS (SELECT 1 FROM alc_api.phone_calls c \
            WHERE c.tenant_id = $1 AND c.phone_mac = $2 \
              AND c.started_at BETWEEN h.at - interval '60 seconds' AND h.at + interval '60 seconds')";
+    /// 社員がまだ決まっていない番号 (足してから 7 日以内の行。携帯の履歴から足した古い着信も入る)
+    pub const UNLINKED: &str = "SELECT DISTINCT caller_number FROM alc_api.phone_calls \
+         WHERE tenant_id = $1 AND deleted_at IS NULL AND employee_id IS NULL \
+           AND caller_number IS NOT NULL AND created_at > now() - interval '7 days'";
+    /// 番号 ($2) の持ち主の LINE WORKS の userId ($3) から、社員を残す。問い合わせの間に消えた・番号が変わった・決まった行は触らない
+    pub const LINK: &str = "UPDATE alc_api.phone_calls c SET employee_id = e.id, updated_at = now() \
+         FROM unnest($2::text[], $3::text[]) AS o(number, user_id) \
+         JOIN alc_api.bp_notify_settings s ON s.tenant_id = $1 AND s.lineworks_user_id = o.user_id \
+         JOIN alc_api.employees e ON e.tenant_id = s.tenant_id AND e.id = s.employee_id AND e.deleted_at IS NULL \
+         WHERE c.tenant_id = $1 AND c.deleted_at IS NULL AND c.employee_id IS NULL \
+           AND c.caller_number = o.number AND c.created_at > now() - interval '7 days'";
     pub const SET_PHONE: &str =
         "INSERT INTO alc_api.phone_call_phones (tenant_id, phone_mac, name) \
          VALUES ($1, $2, $3) ON CONFLICT (tenant_id, phone_mac) \
@@ -261,6 +325,9 @@ pub async fn list(
                     answered_at: r.get(7),
                     ended_at: r.get(8),
                     dev: r.get(9),
+                    employee_id: r.get(10),
+                    employee_name: r.get(11),
+                    employee_code: r.get(12),
                 })
                 .collect();
             let phones = tx
@@ -278,30 +345,32 @@ pub async fn list(
     .await
 }
 
-/// 自動の行を足す・埋める。書けた行数 (0 = 別のテナントの id か手入力の行)
+/// 自動の行を足す・埋める。この書き込みで番号が初めて入ったか (None = 別のテナントの id・手入力の行・消した行)
 pub async fn upsert_auto(
     pg: &mut PgClient,
     tenant_id: Uuid,
     id: Uuid,
     c: CallInput,
     dev: bool,
-) -> Result<u64, Error> {
+) -> Result<Option<bool>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            tx.execute_typed(
-                sql::UPSERT_AUTO,
-                &[
-                    (&tenant_id, Type::UUID),
-                    (&id, Type::UUID),
-                    (&c.phone_mac, Type::TEXT),
-                    (&c.caller_number, Type::TEXT),
-                    (&c.started_at, Type::TIMESTAMPTZ),
-                    (&c.answered_at, Type::TIMESTAMPTZ),
-                    (&c.ended_at, Type::TIMESTAMPTZ),
-                    (&dev, Type::BOOL),
-                ],
-            )
-            .await
+            let row = tx
+                .query_typed_opt(
+                    sql::UPSERT_AUTO,
+                    &[
+                        (&tenant_id, Type::UUID),
+                        (&id, Type::UUID),
+                        (&c.phone_mac, Type::TEXT),
+                        (&c.caller_number, Type::TEXT),
+                        (&c.started_at, Type::TIMESTAMPTZ),
+                        (&c.answered_at, Type::TIMESTAMPTZ),
+                        (&c.ended_at, Type::TIMESTAMPTZ),
+                        (&dev, Type::BOOL),
+                    ],
+                )
+                .await?;
+            Ok(row.map(|r| r.get(0)))
         })
     })
     .await
@@ -337,29 +406,32 @@ pub async fn insert_manual(
     .await
 }
 
+/// 書き直す。別の番号が入ったか (None = 行が無い)
 pub async fn edit(
     pg: &mut PgClient,
     tenant_id: Uuid,
     id: Uuid,
     c: CallInput,
-) -> Result<u64, Error> {
+) -> Result<Option<bool>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            tx.execute_typed(
-                sql::EDIT,
-                &[
-                    (&tenant_id, Type::UUID),
-                    (&id, Type::UUID),
-                    (&c.caller_name, Type::TEXT),
-                    (&c.memo, Type::TEXT),
-                    (&c.phone_mac, Type::TEXT),
-                    (&c.caller_number, Type::TEXT),
-                    (&c.started_at, Type::TIMESTAMPTZ),
-                    (&c.answered_at, Type::TIMESTAMPTZ),
-                    (&c.ended_at, Type::TIMESTAMPTZ),
-                ],
-            )
-            .await
+            let row = tx
+                .query_typed_opt(
+                    sql::EDIT,
+                    &[
+                        (&tenant_id, Type::UUID),
+                        (&id, Type::UUID),
+                        (&c.caller_name, Type::TEXT),
+                        (&c.memo, Type::TEXT),
+                        (&c.phone_mac, Type::TEXT),
+                        (&c.caller_number, Type::TEXT),
+                        (&c.started_at, Type::TIMESTAMPTZ),
+                        (&c.answered_at, Type::TIMESTAMPTZ),
+                        (&c.ended_at, Type::TIMESTAMPTZ),
+                    ],
+                )
+                .await?;
+            Ok(row.map(|r| r.get(0)))
         })
     })
     .await
@@ -407,6 +479,100 @@ pub async fn add_history(
         })
     })
     .await
+}
+
+async fn unlinked(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<String>, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let rows = tx
+                .query_typed(sql::UNLINKED, &[(&tenant_id, Type::UUID)])
+                .await?;
+            Ok(rows.iter().map(|r| r.get(0)).collect())
+        })
+    })
+    .await
+}
+
+async fn set_employees(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    owners: Vec<Owner>,
+) -> Result<u64, Error> {
+    let (numbers, users): (Vec<_>, Vec<_>) =
+        owners.into_iter().map(|o| (o.number, o.user_id)).unzip();
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            tx.execute_typed(
+                sql::LINK,
+                &[
+                    (&tenant_id, Type::UUID),
+                    (&numbers, Type::TEXT_ARRAY),
+                    (&users, Type::TEXT_ARRAY),
+                ],
+            )
+            .await
+        })
+    })
+    .await
+}
+
+/// 社員を引けなかった理由
+enum LinkError {
+    Db(Error),
+    /// LINE WORKS の側の段の固定の語
+    Lineworks(&'static str),
+}
+
+impl From<Error> for LinkError {
+    fn from(e: Error) -> Self {
+        Self::Db(e)
+    }
+}
+
+impl From<&'static str> for LinkError {
+    fn from(label: &'static str) -> Self {
+        Self::Lineworks(label)
+    }
+}
+
+/// 社員がまだ決まっていない着信の番号を LINE WORKS のメンバーと突き合わせ、社員を残す。失敗はログに残すだけ
+/// (着信の記録は済んでいる)
+async fn link(state: &AppState, tenant_id: Uuid) {
+    match try_link(state, tenant_id).await {
+        Ok(()) => {}
+        Err(LinkError::Db(e)) => {
+            state.db_fail("phone call link", &e);
+        }
+        Err(LinkError::Lineworks(label)) => (state.log)(&format!(
+            "tenko: phone call link failed: lineworks ({label})"
+        )),
+    }
+}
+
+/// 問い合わせの間は DB の lock も transaction も持たない
+async fn try_link(state: &AppState, tenant_id: Uuid) -> Result<(), LinkError> {
+    let numbers = unlinked(&mut *state.pg.lock().await, tenant_id).await?;
+    if numbers.is_empty() {
+        return Ok(());
+    }
+    let owners = ask_owners(state, tenant_id, numbers).await?;
+    set_employees(&mut *state.pg.lock().await, tenant_id, owners).await?;
+    Ok(())
+}
+
+async fn ask_owners(
+    state: &AppState,
+    tenant_id: Uuid,
+    numbers: Vec<String>,
+) -> Result<Vec<Owner>, &'static str> {
+    let owners = state.phone_owners.as_ref().ok_or("no binding")?;
+    let body = json!({ "numbers": numbers }).to_string();
+    match owners.post(tenant_id.to_string(), body).await? {
+        (200, body) => serde_json::from_slice::<Owners>(&body)
+            .map(|o| o.users)
+            .map_err(|_| "body"),
+        _ => Err("status"),
+    }
 }
 
 /// 携帯の名前を付ける (None なら消す)
@@ -484,6 +650,19 @@ fn written(state: &AppState, stage: &'static str, got: Result<u64, Error>) -> Re
     }
 }
 
+/// 書いた結果の応答 (行が無ければ 404)。新しい番号が入ったら社員を引く
+async fn written_call(
+    state: &AppState,
+    tenant_id: Uuid,
+    stage: &'static str,
+    got: Result<Option<bool>, Error>,
+) -> Response {
+    if let Ok(Some(true)) = got {
+        link(state, tenant_id).await;
+    }
+    written(state, stage, got.map(|row| row.map_or(0, |_| 1)))
+}
+
 type User = Option<Extension<AuthUser>>;
 type CallBody = Result<Json<CallInput>, JsonRejection>;
 type IdPath = Result<Path<Uuid>, PathRejection>;
@@ -517,13 +696,17 @@ async fn create_handler(
 ) -> Result<Response, Reject> {
     guard(&dev, &user)?;
     let input = body(input)?;
-    let mut pg = state.pg.lock().await;
-    Ok(
-        match insert_manual(&mut pg, tenant_id, input, dev.get()).await {
-            Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id }))).into_response(),
-            Err(e) => state.db_fail("phone call create", &e).into_response(),
-        },
-    )
+    let has_number = input.caller_number.is_some();
+    let got = insert_manual(&mut *state.pg.lock().await, tenant_id, input, dev.get()).await;
+    Ok(match got {
+        Ok(id) => {
+            if has_number {
+                link(&state, tenant_id).await;
+            }
+            (StatusCode::CREATED, Json(json!({ "id": id }))).into_response()
+        }
+        Err(e) => state.db_fail("phone call create", &e).into_response(),
+    })
 }
 
 async fn auto_handler(
@@ -539,9 +722,8 @@ async fn auto_handler(
     if input.phone_mac.is_none() {
         return Err(bad("invalid_phone"));
     }
-    let mut pg = state.pg.lock().await;
-    let got = upsert_auto(&mut pg, tenant_id, id, input, dev.get()).await;
-    Ok(written(&state, "phone call record", got))
+    let got = upsert_auto(&mut *state.pg.lock().await, tenant_id, id, input, dev.get()).await;
+    Ok(written_call(&state, tenant_id, "phone call record", got).await)
 }
 
 async fn edit_handler(
@@ -554,9 +736,8 @@ async fn edit_handler(
 ) -> Result<Response, Reject> {
     guard(&dev, &user)?;
     let (id, input) = (path_id(id)?, body(input)?);
-    let mut pg = state.pg.lock().await;
-    let got = edit(&mut pg, tenant_id, id, input).await;
-    Ok(written(&state, "phone call edit", got))
+    let got = edit(&mut *state.pg.lock().await, tenant_id, id, input).await;
+    Ok(written_call(&state, tenant_id, "phone call edit", got).await)
 }
 
 async fn delete_handler(
@@ -588,13 +769,16 @@ async fn history_handler(
     if input.calls.len() > MAX_HISTORY {
         return Err(bad("invalid_limit"));
     }
-    let mut pg = state.pg.lock().await;
-    Ok(
-        match add_history(&mut pg, tenant_id, input, dev.get()).await {
-            Ok(n) => Json(json!({ "added": n })).into_response(),
-            Err(e) => state.db_fail("phone call history", &e).into_response(),
-        },
-    )
+    let got = add_history(&mut *state.pg.lock().await, tenant_id, input, dev.get()).await;
+    Ok(match got {
+        Ok(n) => {
+            if n > 0 {
+                link(&state, tenant_id).await;
+            }
+            Json(json!({ "added": n })).into_response()
+        }
+        Err(e) => state.db_fail("phone call history", &e).into_response(),
+    })
 }
 
 async fn phone_handler(

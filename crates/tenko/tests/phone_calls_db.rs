@@ -2,11 +2,15 @@
 
 mod support;
 
+use std::sync::{Arc, Mutex};
+
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use support::{
-    admin, app, assert_logs_clean, broken_client, build, call_with, client_as, tenant, App, Got,
-    READ_ONLY_ROLE,
+    admin, app, assert_logs_clean, broken_client, build, build_with, call_with, client_as,
+    employee, rt_client, tenant, App, Got, READ_ONLY_ROLE,
 };
+use tenko::phone_calls::PhoneOwners;
 use uuid::Uuid;
 
 const CALLS: &str = "/api/tenko/phone-calls";
@@ -84,6 +88,7 @@ async fn auto_calls_are_filled_in_and_never_overwritten() {
             "id": id, "source": "auto", "phone_mac": MAC, "caller_number": "0300000000",
             "caller_name": "架空 商店", "memo": "折り返す",
             "started_at": at(0), "answered_at": at(1), "ended_at": at(5), "dev": false,
+            "employee_id": null, "employee_name": null, "employee_code": null,
         })]
     );
 
@@ -162,7 +167,7 @@ async fn manual_calls_and_phone_names() {
         all[1],
         json!({
             "id": id, "source": "manual", "phone_mac": null, "caller_number": "+81-30-0000",
-            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false,
+            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false, "employee_id": null, "employee_name": null, "employee_code": null,
         })
     );
     assert_eq!(calls(&app, t, "?limit=1").await.len(), 1);
@@ -491,4 +496,211 @@ async fn db_failures_are_500_with_fixed_words() {
     );
     let app = build(broken_client().await);
     assert_eq!(send(&app, t, "GET", CALLS, None).await.status, 500);
+}
+
+type Answer = Result<(u16, Vec<u8>), &'static str>;
+
+/// 偽の LINE WORKS: 聞かれた番号を控え、決めた応答を返す
+struct FakeOwners {
+    asked: Mutex<Vec<Value>>,
+    answer: Mutex<Answer>,
+}
+
+impl PhoneOwners for FakeOwners {
+    fn post(&self, _tenant: String, body: String) -> BoxFuture<'_, Answer> {
+        let mut asked: Value = serde_json::from_str(&body).unwrap();
+        let numbers = asked["numbers"].as_array_mut().unwrap();
+        numbers.sort_by_key(|n| n.to_string());
+        self.asked.lock().unwrap().push(asked["numbers"].take());
+        let answer = self.answer.lock().unwrap().clone();
+        Box::pin(async move { answer })
+    }
+}
+
+fn owners(pairs: &[(&str, &str)]) -> Answer {
+    let users: Vec<_> = pairs
+        .iter()
+        .map(|(n, u)| json!({ "number": n, "user_id": u }))
+        .collect();
+    Ok((200, json!({ "users": users }).to_string().into_bytes()))
+}
+
+async fn app_with_owners(answer: Answer) -> (App, Arc<FakeOwners>) {
+    let fake = Arc::new(FakeOwners {
+        asked: Mutex::default(),
+        answer: Mutex::new(answer),
+    });
+    let app = build_with(rt_client().await, None, Some(fake.clone()));
+    (app, fake)
+}
+
+/// 血圧の通知の設定で LINE WORKS に結び付いた社員
+async fn linked_employee(t: Uuid, name: &str, user_id: &str) -> Uuid {
+    let id = employee(t, name).await;
+    admin()
+        .await
+        .execute(
+            "INSERT INTO alc_api.bp_notify_settings (tenant_id, employee_id, lineworks_user_id) VALUES ($1, $2, $3)",
+            &[&t, &id, &user_id],
+        )
+        .await
+        .unwrap();
+    id
+}
+
+const A: &str = "09000000001";
+const B: &str = "+819000000002";
+
+#[tokio::test]
+async fn numbers_are_linked_to_employees() {
+    let (app, fake) = app_with_owners(owners(&[(A, "u-a"), (B, "u-b")])).await;
+    let t = tenant().await;
+    let a = linked_employee(t, "架空 太郎", "u-a").await;
+    let gone = linked_employee(t, "架空 次郎", "u-b").await;
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.employees SET deleted_at = now() WHERE id = $1",
+            &[&gone],
+        )
+        .await
+        .unwrap();
+    let asked = || std::mem::take(&mut *fake.asked.lock().unwrap());
+    let of = |rows: &[Value], at: String| {
+        let c = rows.iter().find(|c| c["started_at"] == json!(at)).unwrap();
+        (c["employee_id"].clone(), c["employee_name"].clone())
+    };
+    let linked = (json!(a), json!("架空 太郎"));
+    let none = (Value::Null, Value::Null);
+
+    // 自動の行: 番号が初めて入ったときだけ聞く (鳴り始め・出た・終わったでは聞かない)
+    let uri = format!("{CALLS}/{}", Uuid::new_v4());
+    for extra in [
+        json!({}),
+        json!({ "caller_number": A }),
+        json!({ "caller_number": A, "answered_at": at(1) }),
+    ] {
+        let mut body = json!({ "phone_mac": MAC, "started_at": at(0) });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(send(&app, t, "PUT", &uri, Some(body)).await.status, 204);
+    }
+    assert_eq!(asked(), [json!([A])]);
+    assert_eq!(of(&calls(&app, t, "").await, at(0)), linked);
+
+    // 携帯の履歴から足した着信。削除済みの社員には結び付けない。何も足さなければ聞かない
+    let history = json!({ "phone_mac": MAC, "calls": [
+        { "started_at": at(10), "caller_number": A, "answered": true },
+        { "started_at": at(20), "caller_number": B, "answered": false },
+    ] });
+    for _ in 0..2 {
+        let uri = format!("{CALLS}/history");
+        let got = send(&app, t, "POST", &uri, Some(history.clone())).await;
+        assert_eq!(got.status, 200);
+    }
+    assert_eq!(asked(), [json!([B, A])]);
+    let rows = calls(&app, t, "").await;
+    assert_eq!(of(&rows, at(10)), linked);
+    assert_eq!(of(&rows, at(20)), none);
+
+    // 手入力: 番号が無ければ聞かない。名前だけの書き直しでは社員を変えず、番号を変えたら外して引き直す
+    let manual = |number: Option<&str>| json!({ "started_at": at(30), "caller_number": number });
+    let got = send(&app, t, "POST", CALLS, Some(manual(None))).await;
+    let uri = format!("{CALLS}/{}", got.json()["id"].as_str().unwrap());
+    assert!(asked().is_empty());
+    let patch = |body: Value| send(&app, t, "PATCH", &uri, Some(body));
+    assert_eq!(patch(manual(Some(A))).await.status, 204);
+    assert_eq!(asked().len(), 1);
+    assert_eq!(of(&calls(&app, t, "").await, at(30)), linked);
+    let mut named = manual(Some(A));
+    named["memo"] = json!("用件");
+    assert_eq!(patch(named).await.status, 204);
+    assert!(asked().is_empty());
+    assert_eq!(of(&calls(&app, t, "").await, at(30)), linked);
+    assert_eq!(patch(manual(Some("0300000000"))).await.status, 204);
+    assert_eq!(of(&calls(&app, t, "").await, at(30)), none);
+    let got = send(&app, t, "POST", CALLS, Some(manual(Some(A)))).await;
+    assert_eq!(got.status, 201);
+
+    // 紐づけ済みの着信も消せて、社員は残らない
+    let uri = format!("{CALLS}/{}", got.json()["id"].as_str().unwrap());
+    assert_eq!(send(&app, t, "DELETE", &uri, None).await.status, 204);
+    let left: i64 = admin()
+        .await
+        .query_one(
+            "SELECT count(*) FROM alc_api.phone_calls WHERE tenant_id = $1 AND deleted_at IS NOT NULL AND employee_id IS NOT NULL",
+            &[&t],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(left, 0);
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn link_failures_keep_the_call_and_are_retried() {
+    let t = tenant().await;
+    let a = linked_employee(t, "架空 太郎", "u-a").await;
+    let post = |at: String| json!({ "started_at": at, "caller_number": A });
+    let (app, fake) = app_with_owners(Err("fetch")).await;
+    for (i, (answer, word)) in [
+        (Err("fetch"), "fetch"),
+        (Ok((502, Vec::new())), "status"),
+        (Ok((200, b"{}".to_vec())), "body"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *fake.answer.lock().unwrap() = answer;
+        let got = send(&app, t, "POST", CALLS, Some(post(at(i as u32)))).await;
+        assert_eq!(got.status, 201);
+        assert_eq!(
+            app.logs().pop().unwrap(),
+            format!("tenko: phone call link failed: lineworks ({word})")
+        );
+    }
+    // DB の失敗 (text に入らない文字)
+    *fake.answer.lock().unwrap() = owners(&[(A, "\0")]);
+    let got = send(&app, t, "POST", CALLS, Some(post(at(4)))).await;
+    assert_eq!(got.status, 201);
+    let log = app.logs().pop().unwrap();
+    assert!(
+        log.starts_with("tenko: phone call link failed: db ("),
+        "{log}"
+    );
+    // 持ち主が居なければそのまま。次の着信で、前の分もまとめて付く
+    *fake.answer.lock().unwrap() = owners(&[]);
+    assert_eq!(
+        send(&app, t, "POST", CALLS, Some(post(at(5)))).await.status,
+        201
+    );
+    *fake.answer.lock().unwrap() = owners(&[(A, "u-a")]);
+    assert_eq!(
+        send(&app, t, "POST", CALLS, Some(post(at(6)))).await.status,
+        201
+    );
+    let rows = calls(&app, t, "").await;
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|c| c["employee_id"] == json!(a)));
+    assert_logs_clean(&app, &[A.to_owned(), "架空".to_owned(), t.to_string()]);
+
+    // 番号の無い着信だけが増えたときは聞かない
+    let other = tenant().await;
+    fake.asked.lock().unwrap().clear();
+    let hidden = json!({ "phone_mac": MAC, "calls": [{ "started_at": at(0), "answered": false }] });
+    let uri = format!("{CALLS}/history");
+    let got = send(&app, other, "POST", &uri, Some(hidden)).await;
+    assert_eq!(got.json(), json!({ "added": 1 }));
+    assert!(fake.asked.lock().unwrap().is_empty());
+
+    // binding が無い (ローカルなど)
+    let app = support::app().await;
+    let got = send(&app, other, "POST", CALLS, Some(post(at(0)))).await;
+    assert_eq!(got.status, 201);
+    assert_eq!(
+        app.logs(),
+        ["tenko: phone call link failed: lineworks (no binding)"]
+    );
 }

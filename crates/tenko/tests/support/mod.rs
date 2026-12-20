@@ -304,6 +304,15 @@ pub fn build(pg: PgClient) -> App {
 
 /// 申請データの置き場 (`files`) を指定して組み立てる
 pub fn build_with_files(pg: PgClient, files: Option<tenko::filing_archives::SharedStore>) -> App {
+    build_with(pg, files, None)
+}
+
+/// 着信の番号の持ち主を引く口 (`phone_owners`) も指定して組み立てる
+pub fn build_with(
+    pg: PgClient,
+    files: Option<tenko::filing_archives::SharedStore>,
+    phone_owners: Option<tenko::phone_calls::SharedPhoneOwners>,
+) -> App {
     let logs = Arc::new(StdMutex::new(Vec::new()));
     let sink = logs.clone();
     let pg = Arc::new(Mutex::new(pg));
@@ -314,6 +323,7 @@ pub fn build_with_files(pg: PgClient, files: Option<tenko::filing_archives::Shar
         clock: Arc::new(|| NOW_MS),
         outbox: outbox.clone(),
         files,
+        phone_owners,
     };
     App {
         router: router().with_state(state),
