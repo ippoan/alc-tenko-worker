@@ -86,6 +86,8 @@ pub const MESSAGES_PATH: &str = "/api/internal/lineworks/messages";
 
 /// 名前の付かない着信を知らせる宛先のグループ (テナントごとに notify の画面で作る)
 pub const NOTICE_GROUP: &str = "着信の名前なし";
+/// 知らせの 1 通に載せる番号の数 (長すぎて送れない失敗を繰り返さないため)
+pub const MAX_NOTICE_LINES: usize = 20;
 
 #[derive(Deserialize)]
 struct Owners {
@@ -748,12 +750,13 @@ async fn notify_unlinked(state: &AppState, tenant_id: Uuid, owners: Pairs) -> Re
     Ok(())
 }
 
-/// 知らせの本文。番号ごとに一番新しい着信を 1 行 (新しい順、日本時間)
+/// 知らせの本文。番号ごとに一番新しい着信を 1 行 (新しい順、日本時間)。[`MAX_NOTICE_LINES`] を超えた番号は件数だけ
 pub fn notice_text(mut calls: Vec<Unnamed>) -> String {
     calls.sort_by_key(|c| Reverse(c.started_at));
     let mut seen = HashSet::new();
+    calls.retain(|c| seen.insert(c.number.clone()));
     let mut text = "【名前の付かない着信】\n".to_owned();
-    for c in calls.iter().filter(|c| seen.insert(&c.number)) {
+    for c in calls.iter().take(MAX_NOTICE_LINES) {
         // `2026-12-20 18:05` の月から後
         text.push_str(&jst_time(&c.started_at)[5..].replace('-', "/"));
         for part in c.phone.iter().chain([&c.number]) {
@@ -761,6 +764,9 @@ pub fn notice_text(mut calls: Vec<Unnamed>) -> String {
             text.push_str(part);
         }
         text.push('\n');
+    }
+    if calls.len() > MAX_NOTICE_LINES {
+        text.push_str(&format!("ほか {} 件\n", calls.len() - MAX_NOTICE_LINES));
     }
     text + "\n管理画面の「血圧の通知」で社員と結び付けると、名前が付きます"
 }

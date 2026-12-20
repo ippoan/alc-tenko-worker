@@ -10,7 +10,9 @@ use support::{
     admin, app, assert_logs_clean, broken_client, build, build_with, call_with, client_as,
     employee, notify_group, rt_client, tenant, App, Got, READ_ONLY_ROLE,
 };
-use tenko::phone_calls::{PhoneOwners, BY_PHONE_PATH, MESSAGES_PATH, NOTICE_GROUP};
+use tenko::phone_calls::{
+    notice_text, PhoneOwners, Unnamed, BY_PHONE_PATH, MESSAGES_PATH, NOTICE_GROUP,
+};
 use uuid::Uuid;
 
 const CALLS: &str = "/api/tenko/phone-calls";
@@ -856,6 +858,32 @@ async fn post_call(app: &App, t: Uuid, body: Value) -> String {
 
 fn notice(lines: &str) -> String {
     format!("【名前の付かない着信】\n{lines}\n管理画面の「血圧の通知」で社員と結び付けると、名前が付きます")
+}
+
+#[test]
+fn notice_lists_up_to_20_numbers() {
+    // 番号 i は i 分の着信。どの番号にも、もっと古い着信がもう 1 件ある (件数には数えない)
+    let text = |n: u32| {
+        let call = |i: u32, at: String| Unnamed {
+            id: Uuid::new_v4(),
+            number: format!("0900000{i:04}"),
+            started_at: at.parse().unwrap(),
+            phone: None,
+        };
+        notice_text(
+            (1..=n)
+                .flat_map(|i| [call(i, at(0)), call(i, at(i))])
+                .collect(),
+        )
+    };
+    let lines = |from: u32, to: u32| {
+        (from..=to)
+            .rev()
+            .map(|i| format!("12/01 10:{i:02} 0900000{i:04}\n"))
+            .collect::<String>()
+    };
+    assert_eq!(text(20), notice(&lines(1, 20)));
+    assert_eq!(text(21), notice(&format!("{}ほか 1 件\n", lines(2, 21))));
 }
 
 #[tokio::test]
