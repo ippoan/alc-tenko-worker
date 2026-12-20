@@ -129,3 +129,11 @@ path = "crates/tenko/src/phone_calls.rs"
 # 着信から LINE WORKS の人と社員を結び付ける (tests/phone_calls_db.rs)
 [[files]]
 path = "crates/tenko/src/phone_call_link.rs"
+
+# 未登録の番号の着信の、平日の朝のまとめ (tests/phone_calls_db.rs)
+[[files]]
+path = "crates/tenko/src/phone_digest.rs"
+
+# 平日か (土日と祝日を除く。単体テスト)
+[[files]]
+path = "crates/tenko/src/jp_holiday.rs"

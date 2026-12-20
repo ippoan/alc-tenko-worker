@@ -2,7 +2,7 @@
 //! (`router`、axum) を workers-rs (`http` / `axum` feature) に載せる。型は ippoan/alc-people-worker と同じ。
 //! DB への経路 (staging = Workers VPC の先の PgBouncer、本番 = Hyperdrive) は [`db::connect`] の 1 か所で出し分ける。
 //! 定時実行 (`scheduled`、Cron Trigger は本番だけ) は予定超過の確認 (crates/tenko の `overdue`、W7c) と止まった点呼の自動取消
-//! (`stale`)・IT点呼 の判定待ちの毎朝のまとめ (`it_pending`)。点呼のメールは種類で「点呼の異常」・「IT点呼通知」・「通常点呼通知」・「機器故障」のグループへ (`mail`)。
+//! (`stale`)・IT点呼 の判定待ちの毎朝のまとめ (`it_pending`)・未登録の番号の着信の平日の朝のまとめ (`phone_digest`)。点呼のメールは種類で「点呼の異常」・「IT点呼通知」・「通常点呼通知」・「機器故障」のグループへ (`mail`)。
 //!
 //! **この Worker は呼び手を認証しない。** 本番・staging とも workers.dev を開けず (`workers_dev` / `preview_urls` = false、
 //! `routes` を持たない)、入口は auth-worker からの Service Binding だけ (wrangler.toml と scripts/check-exposure.sh が保証する)。
@@ -20,13 +20,14 @@ mod webhook;
 
 use std::sync::Arc;
 
+use alc_worker_db::PgClient;
 use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode};
 use futures_util::future::join;
 use futures_util::lock::Mutex;
 use tenko::deliver::{deliver_all, Outbox, Sender};
 use tenko::mail::{notify_all, SharedMailer};
-use tenko::{it_pending, overdue, stale};
+use tenko::{it_pending, overdue, phone_digest, stale};
 use tenko::{router, AppState, LogSink};
 use tower_service::Service;
 use worker::{
@@ -66,6 +67,24 @@ fn error_response(status: StatusCode, code: &str) -> Response<Body> {
     resp
 }
 
+/// 口と定時実行で同じ組み立て
+fn app_state(env: &Env, pg: Arc<Mutex<PgClient>>, outbox: Outbox) -> AppState {
+    AppState {
+        pg,
+        log: log_sink(),
+        // wasm32 で chrono の Utc::now() は使えない (時計を持たない) ので、Date.now() を渡す
+        clock: Arc::new(|| worker::Date::now().as_millis() as i64),
+        outbox,
+        files: env
+            .bucket(TENKO_FILINGS_R2_BINDING)
+            .ok()
+            .map(|b| Arc::new(r2::R2Store::new(b)) as tenko::filing_archives::SharedStore),
+        phone_owners: env.service(ALC_LINEWORKS_BINDING).ok().map(|f| {
+            Arc::new(lineworks::LineworksBinding::new(f)) as tenko::phone_calls::SharedPhoneOwners
+        }),
+    }
+}
+
 #[event(fetch)]
 async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> Result<Response<Body>> {
     // 全リクエストで routing の前に繋ぐ (ippoan/alc-people-worker と同じ)
@@ -88,20 +107,7 @@ async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> Result<Response<Body
     };
     let pg = Arc::new(Mutex::new(pg));
     let outbox = Outbox::default();
-    let state = AppState {
-        pg: pg.clone(),
-        log: log_sink(),
-        // wasm32 で chrono の Utc::now() は使えない (時計を持たない) ので、Date.now() を渡す
-        clock: Arc::new(|| worker::Date::now().as_millis() as i64),
-        outbox: outbox.clone(),
-        files: env
-            .bucket(TENKO_FILINGS_R2_BINDING)
-            .ok()
-            .map(|b| Arc::new(r2::R2Store::new(b)) as tenko::filing_archives::SharedStore),
-        phone_owners: env.service(ALC_LINEWORKS_BINDING).ok().map(|f| {
-            Arc::new(lineworks::LineworksBinding::new(f)) as tenko::phone_calls::SharedPhoneOwners
-        }),
-    };
+    let state = app_state(&env, pg.clone(), outbox.clone());
     let mut resp = match router().with_state(state).call(req).await {
         Ok(r) => r,
         Err(e) => match e {},
@@ -143,6 +149,7 @@ async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> Result<Response<Body
 
 /// 定時実行 (wrangler.toml の `[triggers]`、本番だけ)。cron の式で分ける:
 /// - `it_pending::CRON` (毎朝 06:00 日本時間) — IT点呼 の判定待ちのまとめを notify のグループ「IT点呼通知」へ (crates/tenko の `it_pending::run`)
+/// - `phone_digest::CRON` (毎朝 07:00 日本時間。土日祝は送らない) — 未登録の番号の着信のまとめを notify のグループ「着信の名前なし」へ (crates/tenko の `phone_digest::run`)
 /// - それ以外 (毎時 0 分) — 予定超過の確認 (crates/tenko の `overdue::run`。webhook と、グループ「点呼の異常」へのメール)、
 ///   その**後に**止まった点呼の自動取消 (crates/tenko の `stale::run`。取消が予定超過の通知を握りつぶさないよう、この順。
 ///   取消した本番の点呼ごとに `tenko_cancelled` を webhook とグループ「点呼の異常」へのメールで送る)
@@ -161,6 +168,12 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         let (sent, failed) =
             it_pending::run(Arc::new(Mutex::new(pg)), anomaly_mailer(&env), log_sink()).await;
         console_log!("tenko: it pending mail sent {sent} failed {failed}");
+        return;
+    }
+    if event.cron() == phone_digest::CRON {
+        let state = app_state(&env, Arc::new(Mutex::new(pg)), Outbox::default());
+        let sent = phone_digest::run(&state).await;
+        console_log!("tenko: phone digest sent {sent}");
         return;
     }
     let sender = Sender {

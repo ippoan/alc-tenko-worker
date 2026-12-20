@@ -75,7 +75,7 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_postgres::types::Type;
-use tokio_postgres::Error;
+use tokio_postgres::{Error, Row};
 use uuid::Uuid;
 
 use crate::filing::{error as status_error, is_admin};
@@ -142,9 +142,25 @@ pub struct Unnamed {
     pub phone: Option<String>,
     /// [`Call::lineworks_match`] と同じ
     pub lineworks_match: Option<String>,
+    /// この 1 行にまとめた着信の数 (着信のたびの知らせでは 1)
+    pub count: i64,
 }
 
 impl TxOutput for Unnamed {}
+
+impl Unnamed {
+    /// id・番号・時刻・携帯の名前・LINE WORKS に在ったか・数 の順の行
+    pub(crate) fn read(r: &Row) -> Self {
+        Self {
+            id: r.get(0),
+            number: r.get(1),
+            started_at: r.get(2),
+            phone: r.get(3),
+            lineworks_match: r.get(4),
+            count: r.get(5),
+        }
+    }
+}
 
 /// 着信に付ける「何の点呼の電話か」(始業・中間・終業)。この順に並べる
 pub const TENKO_KINDS: [&str; 3] = ["pre", "mid", "post"];
@@ -564,7 +580,7 @@ pub mod sql {
          RETURNING c.id, c.caller_number, c.started_at, \
            (SELECT n.name FROM alc_api.phone_call_phones n \
              WHERE n.tenant_id = $1 AND n.phone_mac = c.phone_mac), \
-           o.found"
+           o.found, 1::bigint"
     );
     pub const RELEASE_NOTICE: &str = "UPDATE alc_api.phone_calls SET name_notified_at = NULL \
          WHERE tenant_id = $1 AND id = ANY($2)";
@@ -966,7 +982,10 @@ async fn set_employees(
     .await
 }
 
-async fn notice_recipients(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<String>, Error> {
+pub(crate) async fn notice_recipients(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+) -> Result<Vec<String>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let rows = tx
@@ -1001,16 +1020,7 @@ async fn claim_notice(
                     ],
                 )
                 .await?;
-            Ok(rows
-                .iter()
-                .map(|r| Unnamed {
-                    id: r.get(0),
-                    number: r.get(1),
-                    started_at: r.get(2),
-                    phone: r.get(3),
-                    lineworks_match: r.get(4),
-                })
-                .collect())
+            Ok(rows.iter().map(Unnamed::read).collect())
         })
     })
     .await
@@ -1125,6 +1135,19 @@ async fn notify_unlinked(
     }
     let ids = calls.iter().map(|c| c.id).collect();
     let text = notice_text(calls);
+    if !send_to_all(state, tenant_id, to, &text).await {
+        release_notice(&mut *state.pg.lock().await, tenant_id, ids).await?;
+    }
+    Ok(())
+}
+
+/// 宛先の全員へ同じ本文を送る。1 人にでも届いたか (届かなかった宛先はログだけ)
+pub(crate) async fn send_to_all(
+    state: &AppState,
+    tenant_id: Uuid,
+    to: Vec<String>,
+    text: &str,
+) -> bool {
     let mut sent = false;
     for user_id in to {
         let body = json!({
@@ -1143,22 +1166,27 @@ async fn notify_unlinked(
             "tenko: phone call notice failed: lineworks ({why})"
         ));
     }
-    if !sent {
-        release_notice(&mut *state.pg.lock().await, tenant_id, ids).await?;
-    }
-    Ok(())
+    sent
 }
 
 /// 知らせの本文。着信ごとに 1 行 (新しい順、日本時間)。[`MAX_NOTICE_LINES`] を超えた着信は件数だけ。終わりに、名前の付け方の案内
-pub fn notice_text(mut calls: Vec<Unnamed>) -> String {
+pub fn notice_text(calls: Vec<Unnamed>) -> String {
+    text_of("【名前の付かない着信】", calls)
+}
+
+/// 見出しを付けた [`notice_text`]。2 件以上をまとめた行には件数を出す
+pub(crate) fn text_of(heading: &str, mut calls: Vec<Unnamed>) -> String {
     calls.sort_by_key(|c| Reverse(c.started_at));
-    let mut text = "【名前の付かない着信】\n".to_owned();
+    let mut text = format!("{heading}\n");
     for c in calls.iter().take(MAX_NOTICE_LINES) {
         // `2026-12-20 18:05` の月から後
         text.push_str(&jst_time(&c.started_at)[5..].replace('-', "/"));
         for part in c.phone.iter().chain([&c.number]) {
             text.push(' ');
             text.push_str(part);
+        }
+        if c.count > 1 {
+            text.push_str(&format!(" {} 回", c.count));
         }
         text.push_str(match c.lineworks_match.as_deref() {
             Some("one") => " (LINE WORKS にあり・社員と未結び付け)\n",
