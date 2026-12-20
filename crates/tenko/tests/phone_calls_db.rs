@@ -90,7 +90,7 @@ async fn auto_calls_are_filled_in_and_never_overwritten() {
             "id": id, "source": "auto", "phone_mac": MAC, "caller_number": "0300000000",
             "caller_name": "架空 商店", "memo": "折り返す",
             "started_at": at(0), "answered_at": at(1), "ended_at": at(5), "dev": false,
-            "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "lineworks_match": null, "position": null,
+            "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "lineworks_match": null, "phone_contact_name": null, "position": null,
         })]
     );
 
@@ -169,7 +169,7 @@ async fn manual_calls_and_phone_names() {
         all[1],
         json!({
             "id": id, "source": "manual", "phone_mac": null, "caller_number": "+81-30-0000",
-            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false, "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "lineworks_match": null, "position": null,
+            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false, "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "lineworks_match": null, "phone_contact_name": null, "position": null,
         })
     );
     assert_eq!(calls(&app, t, "?limit=1").await.len(), 1);
@@ -315,6 +315,144 @@ async fn phone_history_fills_only_missing_calls() {
             json!([at(30), "0377777777", at(30), null]),
         ]
     );
+}
+
+/// 一覧の、鳴り始めと携帯の連絡先の名前の組 (新しい順)
+async fn contact_names(app: &App, t: Uuid) -> Vec<Value> {
+    calls(app, t, "")
+        .await
+        .into_iter()
+        .map(|c| json!([c["started_at"], c["phone_contact_name"]]))
+        .collect()
+}
+
+#[tokio::test]
+async fn phone_history_keeps_the_contact_name() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    let live = |min: u32, number: &str| json!({ "phone_mac": MAC, "started_at": at(min), "caller_number": number });
+    let put = |t: Uuid, body: Value| {
+        let uri = format!("{CALLS}/{}", Uuid::new_v4());
+        let app = &app;
+        async move {
+            assert_eq!(send(app, t, "PUT", &uri, Some(body)).await.status, 204);
+            uri
+        }
+    };
+    // ライブで記録済みの行・消した行・番号の違う行。別のテナントにも同じ携帯・同じ時刻の行
+    put(t, live(5, "0311110001")).await;
+    let deleted = put(t, live(10, "0311110002")).await;
+    assert_eq!(send(&app, t, "DELETE", &deleted, None).await.status, 204);
+    put(t, live(15, "0311110003")).await;
+    put(other, live(5, "0311110001")).await;
+
+    let long = "名".repeat(101);
+    let history = |first: &str| {
+        json!({ "phone_mac": MAC, "calls": [
+            // 記録済み (携帯の時計が 20 秒進んでいる)
+            { "started_at": "2026-12-01T01:05:20Z", "caller_number": "0311110001", "answered": true, "contact_name": first },
+            { "started_at": "2026-12-01T01:10:10Z", "caller_number": "0311110002", "answered": false, "contact_name": "架空 消子" },
+            { "started_at": at(15), "caller_number": "0311110009", "answered": false, "contact_name": "架空 違子" },
+            // 記録の無い着信
+            { "started_at": at(30), "caller_number": "0311110004", "answered": true, "contact_name": "  架空 次郎  " },
+            { "started_at": at(40), "caller_number": "0311110005", "answered": false, "contact_name": long },
+            { "started_at": at(50), "caller_number": "0311110006", "answered": false, "contact_name": " " },
+        ] })
+    };
+    let uri = format!("{CALLS}/history");
+    let got = send(&app, t, "POST", &uri, Some(history("架空 太郎"))).await;
+    assert_eq!((got.status, got.json()), (200, json!({ "added": 3 })));
+    assert_eq!(
+        contact_names(&app, t).await,
+        vec![
+            json!([at(50), null]),
+            json!([at(40), "名".repeat(100)]),
+            json!([at(30), "架空 次郎"]),
+            json!([at(15), null]),
+            json!([at(5), "架空 太郎"]),
+        ]
+    );
+    // 手入力の名前とは別の欄
+    assert_eq!(calls(&app, t, "").await[4]["caller_name"], Value::Null);
+    assert_eq!(contact_names(&app, other).await, vec![json!([at(5), null])]);
+
+    // 連絡先の名前が変わっていれば書き換える (足す行は無い)
+    let got = send(&app, t, "POST", &uri, Some(history("架空 太郎 (新)"))).await;
+    assert_eq!((got.status, got.json()), (200, json!({ "added": 0 })));
+    assert_eq!(
+        calls(&app, t, "").await[4]["phone_contact_name"],
+        "架空 太郎 (新)"
+    );
+
+    // 消した行は表にも残らない
+    let row = admin()
+        .await
+        .query_one(
+            "SELECT phone_contact_name FROM alc_api.phone_calls WHERE tenant_id = $1 AND deleted_at IS NOT NULL",
+            &[&t],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, Option<String>>(0), None);
+    assert_logs_clean(&app, &["0311110001".to_owned(), "架空".to_owned()]);
+}
+
+#[tokio::test]
+async fn deleting_or_renumbering_drops_the_contact_name() {
+    let app = app().await;
+    let t = tenant().await;
+    let live = format!("{CALLS}/{}", Uuid::new_v4());
+    let body = json!({ "phone_mac": MAC, "started_at": at(0), "caller_number": "0322220001" });
+    assert_eq!(send(&app, t, "PUT", &live, Some(body)).await.status, 204);
+    let manual = json!({ "phone_mac": MAC, "started_at": at(20), "caller_number": "0322220002" });
+    let got = send(&app, t, "POST", CALLS, Some(manual)).await;
+    assert_eq!(got.status, 201);
+    let manual = format!("{CALLS}/{}", got.json()["id"].as_str().unwrap());
+    let history = json!({ "phone_mac": MAC, "calls": [
+        { "started_at": at(0), "caller_number": "0322220001", "answered": true, "contact_name": "架空 一郎" },
+        { "started_at": at(20), "caller_number": "0322220002", "answered": true, "contact_name": "架空 二郎" },
+    ] });
+    let got = send(&app, t, "POST", &format!("{CALLS}/history"), Some(history)).await;
+    assert_eq!((got.status, got.json()), (200, json!({ "added": 0 })));
+    assert_eq!(
+        contact_names(&app, t).await,
+        vec![json!([at(20), "架空 二郎"]), json!([at(0), "架空 一郎"])]
+    );
+
+    // 名前・メモだけの書き直しでは残り、番号を書き直すと外れる
+    let same = json!({ "phone_mac": MAC, "started_at": at(20), "caller_number": "0322220002", "memo": "用件" });
+    assert_eq!(
+        send(&app, t, "PATCH", &manual, Some(same)).await.status,
+        204
+    );
+    assert_eq!(
+        calls(&app, t, "").await[0]["phone_contact_name"],
+        "架空 二郎"
+    );
+    let renumber = json!({ "phone_mac": MAC, "started_at": at(20), "caller_number": "0322220003" });
+    assert_eq!(
+        send(&app, t, "PATCH", &manual, Some(renumber)).await.status,
+        204
+    );
+    // 自動の行は名前とメモの書き直しでは変わらない
+    let named = json!({ "started_at": at(0), "caller_name": "架空 手入力" });
+    assert_eq!(send(&app, t, "PATCH", &live, Some(named)).await.status, 204);
+    assert_eq!(
+        contact_names(&app, t).await,
+        vec![json!([at(20), null]), json!([at(0), "架空 一郎"])]
+    );
+
+    assert_eq!(send(&app, t, "DELETE", &live, None).await.status, 204);
+    let row = admin()
+        .await
+        .query_one(
+            "SELECT phone_contact_name FROM alc_api.phone_calls WHERE tenant_id = $1 AND deleted_at IS NOT NULL",
+            &[&t],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, Option<String>>(0), None);
 }
 
 #[tokio::test]

@@ -6,7 +6,7 @@
 //! - `GET /tenko/phone-calls?from=&to=&limit=` — 鳴り始めの新しい順。`{"calls": [{"id", "source", "phone_mac",
 //!   "caller_number", "caller_name", "memo", "started_at", "answered_at", "ended_at", "dev",
 //!   "employee_id", "employee_name", "employee_code", "employee_department", "employee_office", "book_name", "tenko_kinds",
-//!   "lineworks_match": "none" | "one" | "many" | null, "position": {"at", "address", "speed", "vehicle_name"} | null}],
+//!   "lineworks_match": "none" | "one" | "many" | null, "phone_contact_name", "position": {"at", "address", "speed", "vehicle_name"} | null}],
 //!   "phones": [{"phone_mac", "name"}], "dtako_updated_at": デジタコの位置の記録の一番新しい時刻 | null}`。`from` 以上・`to` 未満 (RFC 3339)、`limit` は既定 200・上限 1000
 //! - `PUT /tenko/phone-calls/{id}` — 自動の行。id は画面が着信ごとに決め、鳴り始め・番号が分かった・出た・終わったのたびに
 //!   同じ id で送る。本文 `{"phone_mac", "started_at", "caller_number"?, "answered_at"?, "ended_at"?}`。
@@ -20,9 +20,12 @@
 //! - `DELETE /tenko/phone-calls/{id}` — 1 件を消す (204)。番号・名前・メモは DB からも値ごと消し、「どの携帯にいつ」だけを
 //!   印付きで残す (携帯の履歴を読み直しても戻らないように)
 //! - `POST /tenko/phone-calls/history` — 携帯の中の着信履歴 (ESP32 の HISTORY) で、記録の無い着信だけを足す
-//!   (`{"added": 件数}`)。本文 `{"phone_mac", "calls": [{"started_at", "caller_number"?, "answered"}]}` (200 件まで。
+//!   (`{"added": 件数}`)。本文 `{"phone_mac", "calls": [{"started_at", "caller_number"?, "answered", "contact_name"?}]}` (200 件まで。
 //!   超えたら `invalid_limit`)。同じ携帯で鳴り始めが前後 60 秒以内の行 (消したものも含む) が在れば記録済みとみなす。
 //!   通話の長さは携帯から取れないので、出た着信は `ended_at` が無い。
+//!   `contact_name` は携帯の連絡先の名前 (通話履歴の vCard の FN。手入力の `caller_name` とは別) で、`phone_contact_name` に残す。
+//!   100 文字を超える分は切り、空は無し。記録済みの行 (同じ携帯・同じ番号・前後 60 秒、消した行を除く) にも入れ、変わっていれば
+//!   書き換える (画面の「電話帳に登録」の名前の初期値。着信の行には出さない)
 //!   本文が `{"relink": true}` なら何も足さず、社員だけを引き直す (`{"added": 0, "linked": 付いた・変わった行数}`。LINE WORKS に
 //!   聞けなければ 502 `lineworks_unavailable`)。このときだけ、付いている社員も今の結び付きに付け替える (30 日以内の着信)
 //! - `PUT /tenko/phone-call-phones/{mac}` — 携帯の名前 `{"name"}`。空なら消す (204)
@@ -204,6 +207,9 @@ pub struct HistoryCall {
     pub started_at: DateTime<Utc>,
     pub caller_number: Option<String>,
     pub answered: bool,
+    /// 携帯の連絡先の名前 (vCard の FN)。手入力の名前 (`caller_name`) とは別
+    #[serde(default)]
+    pub contact_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,6 +222,9 @@ pub struct HistoryInput {
     #[serde(default)]
     pub relink: bool,
 }
+
+/// 携帯の連絡先の名前の文字数の上限 (`phone_calls.phone_contact_name` の CHECK)
+pub const MAX_CONTACT_NAME: usize = 100;
 
 /// 一度に受ける携帯の履歴の件数 (ESP32 は着信・不在を 50 件ずつ送る)
 pub const MAX_HISTORY: usize = 200;
@@ -249,6 +258,8 @@ pub struct Call {
     pub tenko_kinds: Vec<String>,
     /// 番号が LINE WORKS に在ったか (最後に引いた結果。`none`・`one`・`many`)。まだ引いていなければ None
     pub lineworks_match: Option<String>,
+    /// 携帯の連絡先の名前 (携帯の履歴から。電話帳に登録するときの名前の初期値)
+    pub phone_contact_name: Option<String>,
     /// 鳴り始めに一番近い、車両の位置
     pub position: Option<Position>,
 }
@@ -444,7 +455,7 @@ pub mod sql {
     /// 社員は、後から削除済みになっても紐づけ済みの行には名前を出す
     pub const LIST: &str = concat!(
         "SELECT c.id, c.source, c.phone_mac, c.caller_number, c.caller_name, c.memo, \
-         c.started_at, c.answered_at, c.ended_at, c.dev, c.employee_id, e.name, e.code, e.department, b.name, c.tenko_kinds, s.short_name, c.lineworks_match \
+         c.started_at, c.answered_at, c.ended_at, c.dev, c.employee_id, e.name, e.code, e.department, b.name, c.tenko_kinds, s.short_name, c.lineworks_match, c.phone_contact_name \
          FROM alc_api.phone_calls c \
          LEFT JOIN alc_api.employees e ON e.tenant_id = c.tenant_id AND e.id = c.employee_id ",
         short_name_join!(),
@@ -496,7 +507,7 @@ pub mod sql {
     pub const INSERT_MANUAL: &str = "INSERT INTO alc_api.phone_calls \
          (tenant_id, source, phone_mac, caller_number, caller_name, memo, started_at, answered_at, ended_at, dev) \
          VALUES ($1, 'manual', $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id";
-    /// 書き直し。自動の行は名前とメモだけ。番号が変わったら社員・LINE WORKS に在ったか・知らせた印を外す。返すのは「別の番号が入ったか」
+    /// 書き直し。自動の行は名前とメモだけ。番号が変わったら社員・LINE WORKS に在ったか・知らせた印・携帯の連絡先の名前を外す。返すのは「別の番号が入ったか」
     pub const EDIT: &str =
         "WITH old AS (SELECT caller_number FROM alc_api.phone_calls WHERE tenant_id = $1 AND id = $2) \
          UPDATE alc_api.phone_calls SET caller_name = $3, memo = $4, updated_at = now(), \
@@ -509,6 +520,8 @@ pub mod sql {
              THEN NULL ELSE name_notified_at END, \
            lineworks_match = CASE WHEN source = 'manual' AND caller_number IS DISTINCT FROM $6 \
              THEN NULL ELSE lineworks_match END, \
+           phone_contact_name = CASE WHEN source = 'manual' AND caller_number IS DISTINCT FROM $6 \
+             THEN NULL ELSE phone_contact_name END, \
            started_at = CASE source WHEN 'manual' THEN $7 ELSE started_at END, \
            answered_at = CASE source WHEN 'manual' THEN $8 ELSE answered_at END, \
            ended_at = CASE source WHEN 'manual' THEN $9 ELSE ended_at END \
@@ -518,17 +531,27 @@ pub mod sql {
     pub const DELETE: &str =
         "UPDATE alc_api.phone_calls SET deleted_at = now(), updated_at = now(), \
            caller_number = NULL, caller_name = NULL, memo = NULL, employee_id = NULL, \
-           tenko_kinds = '{}', lineworks_match = NULL \
+           tenko_kinds = '{}', lineworks_match = NULL, phone_contact_name = NULL \
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL";
     /// 携帯の履歴のうち、記録の無い着信だけを足す
     pub const ADD_HISTORY: &str = "INSERT INTO alc_api.phone_calls \
-         (tenant_id, source, phone_mac, caller_number, started_at, answered_at, ended_at, dev) \
+         (tenant_id, source, phone_mac, caller_number, started_at, answered_at, ended_at, dev, phone_contact_name) \
          SELECT $1, 'auto', $2, h.number, h.at, CASE WHEN h.answered THEN h.at END, \
-           CASE WHEN NOT h.answered THEN h.at END, $6 \
-         FROM unnest($3::timestamptz[], $4::text[], $5::bool[]) AS h(at, number, answered) \
+           CASE WHEN NOT h.answered THEN h.at END, $6, h.name \
+         FROM unnest($3::timestamptz[], $4::text[], $5::bool[], $7::text[]) AS h(at, number, answered, name) \
          WHERE NOT EXISTS (SELECT 1 FROM alc_api.phone_calls c \
            WHERE c.tenant_id = $1 AND c.phone_mac = $2 \
              AND c.started_at BETWEEN h.at - interval '60 seconds' AND h.at + interval '60 seconds')";
+    /// 記録済みの着信 (ライブで残した行など。同じ携帯・同じ番号・前後 60 秒) に、携帯の連絡先の名前 ($5) を入れる。
+    /// 消した行・番号の無い着信・名前の無い履歴は触らない。名前が変わっていれば書き換える
+    pub const FILL_CONTACT_NAME: &str =
+        "UPDATE alc_api.phone_calls c SET phone_contact_name = h.name, updated_at = now() \
+         FROM unnest($3::timestamptz[], $4::text[], $5::text[]) AS h(at, number, name) \
+         WHERE c.tenant_id = $1 AND c.phone_mac = $2 AND c.deleted_at IS NULL \
+           AND h.name IS NOT NULL AND h.number IS NOT NULL \
+           AND c.caller_number = h.number \
+           AND c.phone_contact_name IS DISTINCT FROM h.name \
+           AND c.started_at BETWEEN h.at - interval '60 seconds' AND h.at + interval '60 seconds'";
     /// 引く番号。ふだん ($2 = false) は社員がまだ決まっていない、足してから 7 日以内の行 (携帯の履歴から足した古い着信も入る)。
     /// 頼まれたとき ($2 = true) は、決まっていない行の全部と 30 日以内の着信
     pub const UNLINKED: &str = "SELECT DISTINCT caller_number FROM alc_api.phone_calls \
@@ -631,6 +654,7 @@ pub async fn list(
                     tenko_kinds: r.get(15),
                     employee_office: r.get(16),
                     lineworks_match: r.get(17),
+                    phone_contact_name: r.get(18),
                     position: None,
                 })
                 .collect();
@@ -879,6 +903,15 @@ pub async fn add_history(
 ) -> Result<u64, Error> {
     let at: Vec<_> = input.calls.iter().map(|c| c.started_at).collect();
     let answered: Vec<_> = input.calls.iter().map(|c| c.answered).collect();
+    // 連絡先の名前は 100 文字 (表の CHECK) で切る (1 件の長い名前で全部を落とさない)。DB に入らない文字は除く
+    let names: Vec<Option<String>> = input
+        .calls
+        .iter()
+        .map(|c| {
+            tidy(c.contact_name.as_ref().map(|s| s.replace('\0', "")))
+                .map(|s| s.chars().take(MAX_CONTACT_NAME).collect::<String>())
+        })
+        .collect();
     // 番号の形でないもの (携帯が入れてくる「非通知」等の文字) は番号なしとして残す
     let numbers: Vec<_> = input
         .calls
@@ -887,18 +920,32 @@ pub async fn add_history(
         .collect();
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
+            let added = tx
+                .execute_typed(
+                    sql::ADD_HISTORY,
+                    &[
+                        (&tenant_id, Type::UUID),
+                        (&input.phone_mac, Type::TEXT),
+                        (&at, Type::TIMESTAMPTZ_ARRAY),
+                        (&numbers, Type::TEXT_ARRAY),
+                        (&answered, Type::BOOL_ARRAY),
+                        (&dev, Type::BOOL),
+                        (&names, Type::TEXT_ARRAY),
+                    ],
+                )
+                .await?;
             tx.execute_typed(
-                sql::ADD_HISTORY,
+                sql::FILL_CONTACT_NAME,
                 &[
                     (&tenant_id, Type::UUID),
                     (&input.phone_mac, Type::TEXT),
                     (&at, Type::TIMESTAMPTZ_ARRAY),
                     (&numbers, Type::TEXT_ARRAY),
-                    (&answered, Type::BOOL_ARRAY),
-                    (&dev, Type::BOOL),
+                    (&names, Type::TEXT_ARRAY),
                 ],
             )
-            .await
+            .await?;
+            Ok(added)
         })
     })
     .await
