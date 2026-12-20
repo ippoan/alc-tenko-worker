@@ -50,6 +50,7 @@ pub mod fire;
 pub mod it_pending;
 pub mod mail;
 pub mod models;
+pub mod office_short_names;
 pub mod offices;
 pub mod overdue;
 pub mod phone_book;
@@ -133,6 +134,7 @@ pub fn router() -> Router<AppState> {
         .merge(filing::router())
         .merge(filing_archives::router())
         .merge(filings::router())
+        .merge(office_short_names::router())
         .merge(offices::router())
         .merge(phone_book::router())
         .merge(phone_calls::router())

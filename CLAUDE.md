@@ -113,10 +113,12 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   社員を消さない版 (v0.1.42 以前) へ戻すと、紐づいた着信の削除が 276 の CHECK で 500 になる。
   **電話帳** (`phone_book.rs`、`/api/tenko/phone-calls/phone-book`、alc-migrations 278): 番号の揃え方は SQL の式 1 つ (`dial!`) だけ (Rust に写さない)。
   着信には写さず、一覧で結び付ける (`book_name`)。dev の軸は持たない。点呼の印 `tenko_kinds` (pre・mid・post) は PATCH だけが書き、送らなければ今のまま。
+  **営業所の略称** (`office_short_names.rs`、`/api/tenko/office-short-names`、alc-migrations 279): 一番星の部門C (社員の `department_code`) に付ける。
+  鍵は点呼の営業所との対応 (231) と同じ (source, code)。着信には写さず、一覧で結び付ける (`employee_office`)。部門の名前では結び付けない。
   **電話の時の位置** (一覧の `position`・`/{id}/positions`): `dtakologs` を読むだけで、着信に残さない (7 日以内だけ)。乗務員名の頭の `(社員番号)` で引く。
   `data_date_time` は TEXT なので、索引が効くよう **`::timestamptz` で列を包まず**同じ形の文字列で比べる (文を変えたら `alc_api_rt` の `EXPLAIN` で
   Index Cond に上限と下限が出るのを確かめる)。一覧で引けなくても一覧は返す。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 14・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・office_short_names_db 3・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 14・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。
