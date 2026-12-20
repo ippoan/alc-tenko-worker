@@ -860,38 +860,41 @@ async fn post_call(app: &App, t: Uuid, body: Value) -> String {
     got.json()["id"].as_str().unwrap().to_owned()
 }
 
-fn notice(lines: &str) -> String {
-    format!("【名前の付かない着信】\n{lines}\n管理画面の「血圧の通知」で社員と結び付けると、名前が付きます")
+const IN: &str = "(LINE WORKS にあり・社員と未結び付け)";
+const OUT: &str = "(LINE WORKS に無い番号)";
+const TO_LINK: &str = "\n管理画面の「血圧の通知」で社員と結び付けると、名前が付きます";
+const TO_BOOK: &str = "\n着信履歴の「電話帳に登録」で名前を付けると、次から知らせません";
+
+fn notice(lines: &str, guide: &str) -> String {
+    format!("【名前の付かない着信】\n{lines}{guide}")
 }
 
 #[test]
-fn notice_lists_up_to_20_numbers() {
-    // 番号 i は i 分の着信。どの番号にも、もっと古い着信がもう 1 件ある (件数には数えない)
+fn notice_lists_up_to_20_calls() {
+    // i 分の着信。番号は 2 つだけで、同じ番号でも着信ごとに 1 行
     let text = |n: u32| {
-        let call = |i: u32, at: String| Unnamed {
+        let call = |i: u32| Unnamed {
             id: Uuid::new_v4(),
-            number: format!("0900000{i:04}"),
-            started_at: at.parse().unwrap(),
+            number: format!("0900000000{}", i % 2),
+            started_at: at(i).parse().unwrap(),
             phone: None,
+            in_lineworks: false,
         };
-        notice_text(
-            (1..=n)
-                .flat_map(|i| [call(i, at(0)), call(i, at(i))])
-                .collect(),
-        )
+        notice_text((1..=n).map(call).collect())
     };
     let lines = |from: u32, to: u32| {
         (from..=to)
             .rev()
-            .map(|i| format!("12/01 10:{i:02} 0900000{i:04}\n"))
+            .map(|i| format!("12/01 10:{i:02} 0900000000{} {OUT}\n", i % 2))
             .collect::<String>()
     };
-    assert_eq!(text(20), notice(&lines(1, 20)));
-    assert_eq!(text(21), notice(&format!("{}ほか 1 件\n", lines(2, 21))));
+    assert_eq!(text(20), notice(&lines(1, 20), TO_BOOK));
+    let more = format!("{}ほか 1 件\n", lines(2, 21));
+    assert_eq!(text(21), notice(&more, TO_BOOK));
 }
 
 #[tokio::test]
-async fn unnamed_numbers_are_noticed_once() {
+async fn every_unnamed_call_is_noticed_once() {
     let (app, fake) = app_with_owners(owners(&[(A, "u-a"), (B, "u-b")])).await;
     let t = tenant().await;
     let phone = format!("/api/tenko/phone-call-phones/{MAC}");
@@ -908,6 +911,7 @@ async fn unnamed_numbers_are_noticed_once() {
         )
     };
 
+    const OUTSIDE: &str = "0300000000";
     // グループが無い・使える宛先が居ない間は、送らず印も付けない
     let first = json!([{ "started_at": at(0), "caller_number": A, "answered": true }]);
     assert_eq!(history(first).await.status, 200);
@@ -921,19 +925,30 @@ async fn unnamed_numbers_are_noticed_once() {
     assert!(fake.take_sent().is_empty());
     assert_eq!(marked(t).await, 0);
 
-    // 宛先が入った: 番号ごとに一番新しい着信を 1 行にした 1 通を、1 人ずつに。前の着信にも印が付く
+    // 宛先が入った: 前の着信も合わせて、着信ごとに 1 行の 1 通を、1 人ずつに。LINE WORKS に無い番号も、番号の無い着信は除く
     notice_member(t, group, "u-boss", true).await;
     notice_member(t, group, "u-sub", true).await;
     let third = json!([
         { "started_at": at(20), "caller_number": A, "answered": false },
         { "started_at": at(30), "caller_number": B, "answered": false },
-        // 持ち主が LINE WORKS に居ない
-        { "started_at": at(40), "caller_number": "0300000000", "answered": false },
+        { "started_at": at(40), "caller_number": OUTSIDE, "answered": false },
+        { "started_at": at(45), "caller_number": null, "answered": false },
     ]);
-    assert_eq!(history(third).await.status, 200);
-    let text = notice(&format!(
-        "12/01 10:30 架空 本社 {B}\n12/01 10:20 架空 本社 {A}\n"
-    ));
+    assert_eq!(history(third.clone()).await.status, 200);
+    let line = |min: u32, number: &str, label: &str| {
+        format!("12/01 10:{min:02} 架空 本社 {number} {label}\n")
+    };
+    let text = notice(
+        &[
+            line(40, OUTSIDE, OUT),
+            line(30, B, IN),
+            line(20, A, IN),
+            line(10, A, IN),
+            line(0, A, IN),
+        ]
+        .concat(),
+        &format!("{TO_LINK}{TO_BOOK}"),
+    );
     assert_eq!(
         fake.take_sent(),
         [
@@ -941,18 +956,97 @@ async fn unnamed_numbers_are_noticed_once() {
             ("u-sub".to_owned(), text)
         ]
     );
-    assert_eq!(marked(t).await, 4);
+    assert_eq!(marked(t).await, 5);
 
-    // 同じ番号は 2 回知らせない。別の番号は知らせる (携帯の名前が無ければ時刻と番号だけ)
-    const C: &str = "07000000003";
-    *fake.answer.lock().unwrap() = owners(&[(A, "u-a"), (B, "u-b"), (C, "u-c")]);
-    post_call(&app, t, json!({ "started_at": at(50), "caller_number": A })).await;
+    // 同じ着信を読み直しても (結び付きを変えた直後の引き直しも)、名前を取り直しても、もう知らせない
+    linked_employee(t, "架空 次郎", "u-z").await;
+    let asked = fake.asked.lock().unwrap().len();
+    assert_eq!(history(third).await.json()["added"], 0);
+    let relink = json!({ "relink": true });
+    let uri = format!("{CALLS}/history");
+    assert_eq!(send(&app, t, "POST", &uri, Some(relink)).await.status, 200);
+    assert_eq!(fake.asked.lock().unwrap().len(), asked + 2);
     assert!(fake.take_sent().is_empty());
-    post_call(&app, t, json!({ "started_at": at(51), "caller_number": C })).await;
-    let sent = fake.take_sent();
-    assert_eq!(sent.len(), 2);
-    assert_eq!(sent[0].1, notice(&format!("12/01 10:51 {C}\n")));
+
+    // 同じ番号でも、次の着信はまた知らせる (前の着信は載せない。携帯の名前が無ければ時刻と番号だけ)
+    for (min, number, label, guide) in [(50, A, IN, TO_LINK), (51, OUTSIDE, OUT, TO_BOOK)] {
+        post_call(
+            &app,
+            t,
+            json!({ "started_at": at(min), "caller_number": number }),
+        )
+        .await;
+        let sent = fake.take_sent();
+        assert_eq!(sent.len(), 2);
+        let line = format!("12/01 10:{min} {number} {label}\n");
+        assert_eq!(sent[0].1, notice(&line, guide));
+    }
     assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn one_call_is_one_notice_through_all_its_writes() {
+    let (app, fake) = app_with_owners(owners(&[])).await;
+    let t = tenant().await;
+    notice_member(t, notify_group(t, NOTICE_GROUP).await, "u-boss", true).await;
+    const NUMBER: &str = "0300000000";
+    let uri = format!("{CALLS}/{}", Uuid::new_v4());
+    let write = |extra: Value| {
+        let mut body = json!({ "phone_mac": MAC, "started_at": at(0) });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        send(&app, t, "PUT", &uri, Some(body))
+    };
+    let answered = json!({ "caller_number": NUMBER, "answered_at": at(1) });
+    let ended = json!({ "caller_number": NUMBER, "answered_at": at(1), "ended_at": at(2) });
+
+    // 鳴り始め (番号はまだ無い) では送らない
+    assert_eq!(write(json!({})).await.status, 204);
+    assert!(fake.take_sent().is_empty());
+    // 番号が分かったとき、持ち主を引けなければ送らず、印も付けない
+    *fake.answer.lock().unwrap() = Err("fetch");
+    assert_eq!(write(json!({ "caller_number": NUMBER })).await.status, 204);
+    assert!(fake.take_sent().is_empty());
+    assert_eq!(marked(t).await, 0);
+    // 次の着信の書き込みが続いても、送るのは 1 通だけ。送れなかった前の着信も載る
+    *fake.answer.lock().unwrap() = owners(&[]);
+    let next = format!("{CALLS}/{}", Uuid::new_v4());
+    for extra in [
+        json!({}),
+        json!({ "caller_number": NUMBER }),
+        json!({ "caller_number": NUMBER }),
+        json!({ "caller_number": NUMBER, "answered_at": at(31) }),
+        json!({ "caller_number": NUMBER, "answered_at": at(31), "ended_at": at(32) }),
+    ] {
+        let mut body = json!({ "phone_mac": MAC, "started_at": at(30) });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(send(&app, t, "PUT", &next, Some(body)).await.status, 204);
+    }
+    assert_eq!(write(answered).await.status, 204);
+    assert_eq!(write(ended).await.status, 204);
+    let lines = format!("12/01 10:30 {NUMBER} {OUT}\n12/01 10:00 {NUMBER} {OUT}\n");
+    assert_eq!(
+        fake.take_sent(),
+        [("u-boss".to_owned(), notice(&lines, TO_BOOK))]
+    );
+
+    // 携帯の履歴で同じ着信を読み直しても増えない
+    let body = json!({ "phone_mac": MAC, "calls": [
+        { "started_at": at(0), "caller_number": NUMBER, "answered": true },
+        { "started_at": at(30), "caller_number": NUMBER, "answered": true },
+    ] });
+    let uri = format!("{CALLS}/history");
+    let got = send(&app, t, "POST", &uri, Some(body)).await;
+    assert_eq!(got.json()["added"], 0);
+    assert!(fake.take_sent().is_empty());
+    assert_eq!(marked(t).await, 2);
+    assert_eq!(
+        app.logs(),
+        ["tenko: phone call link failed: lineworks (fetch)"]
+    );
 }
 
 #[tokio::test]
@@ -999,7 +1093,14 @@ async fn linked_named_and_dev_calls_are_not_noticed() {
     post_call(&app, t, json!({ "started_at": at(4), "caller_number": B })).await;
     assert_eq!(
         fake.take_sent(),
-        [("u-boss".to_owned(), notice(&format!("12/01 10:04 {B}\n")))]
+        // 前の、名前の行が在る間に来た着信 (2 分) も載る
+        [(
+            "u-boss".to_owned(),
+            notice(
+                &format!("12/01 10:04 {B} {IN}\n12/01 10:02 {B} {IN}\n"),
+                TO_LINK
+            )
+        )]
     );
 
     // 社員を削除したら、その人は結び付いていない
@@ -1047,7 +1148,7 @@ async fn failed_notices_are_retried_and_renumbering_clears_the_mark() {
     assert_eq!(marked(t).await, 2);
     fake.refuse.lock().unwrap().clear();
 
-    // 手入力の番号を変えたら印が外れ、新しい番号として知らせる。名前・メモだけの書き直しでは外れない
+    // 手入力の番号を変えたら印が外れ、新しい番号の着信として知らせる。名前・メモだけの書き直しでは外れない
     let uri = format!("{CALLS}/{id}");
     let patch = |body: Value| send(&app, t, "PATCH", &uri, Some(body));
     let mut memo = call(0, A);
@@ -1055,12 +1156,14 @@ async fn failed_notices_are_retried_and_renumbering_clears_the_mark() {
     assert_eq!(patch(memo).await.status, 204);
     assert_eq!(marked(t).await, 2);
     assert!(fake.take_sent().is_empty());
-    assert_eq!(patch(call(0, "0300000000")).await.status, 204);
-    assert_eq!(marked(t).await, 1);
-    assert!(fake.take_sent().is_empty());
-    assert_eq!(patch(call(0, B)).await.status, 204);
-    assert_eq!(marked(t).await, 2);
-    assert_eq!(fake.take_sent().len(), 2);
+    for (number, label, guide) in [("0300000000", OUT, TO_BOOK), (B, IN, TO_LINK)] {
+        assert_eq!(patch(call(0, number)).await.status, 204);
+        assert_eq!(marked(t).await, 2);
+        let sent = fake.take_sent();
+        assert_eq!(sent.len(), 2);
+        let line = format!("12/01 10:00 {number} {label}\n");
+        assert_eq!(sent[0].1, notice(&line, guide));
+    }
 
     // DB の失敗 (この番号だけ印を付けられなくする) でも、着信は残る
     const STUCK: &str = "08099999999";

@@ -42,10 +42,11 @@
 //!
 //! ## 名前の付かない着信の知らせ (`name_notified_at`、alc-migrations 277)
 //!
-//! 番号の持ち主が LINE WORKS に居るのに社員と結び付いていない着信は、社員を引いた後に [`notify_unlinked`] が notify のグループ
+//! 番号が在るのに社員と結び付かなかった着信 (LINE WORKS に無い番号も) は、社員を引いた後に [`notify_unlinked`] が notify のグループ
 //! 「着信の名前なし」([`NOTICE_GROUP`]) の人へ LINE WORKS で 1 通にまとめて知らせる。グループ・宛先が無ければ送らない (印も付けない)。
-//! **同じ番号は 1 回だけ**: 先に印を付け、付けられた着信だけを送る。誰にも送れなければ印を外し、次の着信で送り直す。
-//! 人が名前を書いた番号・電話帳 ([`crate::phone_book`]) に在る番号・dev の行は知らせない。送れなくても、着信の記録と社員の結び付けの応答は変えない。
+//! **着信 1 件につき 1 回** (同じ番号でも着信のたび): 先に印を付け、付けられた着信だけを送る。誰にも送れなければ印を外し、次の着信で
+//! 送り直す。足してから 7 日以内の行だけ。番号の持ち主を引けなかった回は送らない (次の回に送る)。
+//! 人が名前を書いた番号・電話帳 ([`crate::phone_book`]) に在る番号・番号の無い着信・dev の行は知らせない。送れなくても、着信の記録と社員の結び付けの応答は変えない。
 //!
 //! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_query`・`invalid_limit`・`invalid_phone`・`invalid_number`・
 //! `invalid_text` (名前 100 文字・メモ 2000 文字まで)・`invalid_time` (鳴り始め ≦ 出た ≦ 終わり)・`invalid_tenko_kinds`。
@@ -54,7 +55,7 @@
 //! 電話番号・名前・メモ・位置は個人情報なので、ログ・エラー応答は固定の語だけ。
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use alc_core_wasm::{AuthUser, DeviceDevSlot, TenantId};
@@ -96,7 +97,7 @@ pub const MESSAGES_PATH: &str = "/api/internal/lineworks/messages";
 
 /// 名前の付かない着信を知らせる宛先のグループ (テナントごとに notify の画面で作る)
 pub const NOTICE_GROUP: &str = "着信の名前なし";
-/// 知らせの 1 通に載せる番号の数 (長すぎて送れない失敗を繰り返さないため)
+/// 知らせの 1 通に載せる着信の数 (長すぎて送れない失敗を繰り返さないため)
 pub const MAX_NOTICE_LINES: usize = 20;
 
 #[derive(Deserialize)]
@@ -119,6 +120,8 @@ pub struct Unnamed {
     pub started_at: DateTime<Utc>,
     /// 携帯に付けた名前
     pub phone: Option<String>,
+    /// 番号の持ち主が LINE WORKS に居るか (持ち主が 1 人に決まらない番号も「居ない」になる)
+    pub in_lineworks: bool,
 }
 
 impl TxOutput for Unnamed {}
@@ -477,15 +480,17 @@ pub mod sql {
          JOIN alc_api.notify_recipients r ON r.id = m.recipient_id \
          WHERE g.tenant_id = $1 AND r.tenant_id = $1 AND g.name = $2 \
            AND r.enabled AND r.lineworks_user_id IS NOT NULL ORDER BY 1";
-    /// 知らせる着信に印を付ける。$2・$3 は [`LINK`] と同じ。人が名前を書いた・知らせたかは番号ごとに見る
+    /// 知らせる着信に印を付ける。$2 = 引いた番号の全部、$3 = その持ち主の LINE WORKS の userId (居なければ NULL)。
+    /// 知らせたかは着信ごとに、人が名前を書いたかは番号ごとに見る。問い合わせの間に入った、社員の居る番号の着信は除く
     pub const CLAIM_NOTICE: &str = concat!(
         "UPDATE alc_api.phone_calls c SET name_notified_at = now() \
          FROM unnest($2::text[], $3::text[]) AS o(number, user_id) \
          WHERE c.tenant_id = $1 AND c.caller_number = o.number AND c.deleted_at IS NULL \
            AND NOT c.dev AND c.employee_id IS NULL AND c.name_notified_at IS NULL \
+           AND c.created_at > now() - interval '7 days' \
            AND NOT EXISTS (SELECT 1 FROM alc_api.phone_calls p \
              WHERE p.tenant_id = $1 AND p.caller_number = o.number AND p.deleted_at IS NULL \
-               AND (p.name_notified_at IS NOT NULL OR p.caller_name IS NOT NULL)) \
+               AND p.caller_name IS NOT NULL) \
            AND NOT EXISTS (SELECT 1 FROM alc_api.phone_book b \
              WHERE b.tenant_id = $1 AND b.number = ",
         dial!("o.number"),
@@ -494,7 +499,8 @@ pub mod sql {
              WHERE s.tenant_id = $1 AND s.lineworks_user_id = o.user_id AND e.deleted_at IS NULL) \
          RETURNING c.id, c.caller_number, c.started_at, \
            (SELECT n.name FROM alc_api.phone_call_phones n \
-             WHERE n.tenant_id = $1 AND n.phone_mac = c.phone_mac)"
+             WHERE n.tenant_id = $1 AND n.phone_mac = c.phone_mac), \
+           o.user_id IS NOT NULL"
     );
     pub const RELEASE_NOTICE: &str = "UPDATE alc_api.phone_calls SET name_notified_at = NULL \
          WHERE tenant_id = $1 AND id = ANY($2)";
@@ -888,7 +894,8 @@ async fn notice_recipients(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<Str
 async fn claim_notice(
     pg: &mut PgClient,
     tenant_id: Uuid,
-    (numbers, users): Pairs,
+    numbers: Vec<String>,
+    users: Vec<Option<String>>,
 ) -> Result<Vec<Unnamed>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
@@ -909,6 +916,7 @@ async fn claim_notice(
                     number: r.get(1),
                     started_at: r.get(2),
                     phone: r.get(3),
+                    in_lineworks: r.get(4),
                 })
                 .collect())
         })
@@ -974,21 +982,28 @@ async fn try_link(state: &AppState, tenant_id: Uuid, all: bool) -> Result<u64, L
     if numbers.is_empty() {
         return Ok(0);
     }
-    let owners = ask_owners(state, tenant_id, numbers).await?;
+    let owners = ask_owners(state, tenant_id, numbers.clone()).await?;
     let linked = set_employees(&mut *state.pg.lock().await, tenant_id, owners.clone(), all).await?;
-    if let Err(e) = notify_unlinked(state, tenant_id, owners).await {
+    if let Err(e) = notify_unlinked(state, tenant_id, numbers, owners).await {
         state.db_fail("phone call notice", &e);
     }
     Ok(linked)
 }
 
-/// 持ち主が LINE WORKS に居るのに社員と結び付いていない番号を、まだなら知らせる。送る間は DB の lock も transaction も持たない
-async fn notify_unlinked(state: &AppState, tenant_id: Uuid, owners: Pairs) -> Result<(), Error> {
+/// 引いた番号 (`numbers`) のうち社員と結び付かなかった着信を、まだなら知らせる。送る間は DB の lock も transaction も持たない
+async fn notify_unlinked(
+    state: &AppState,
+    tenant_id: Uuid,
+    numbers: Vec<String>,
+    owners: Pairs,
+) -> Result<(), Error> {
     let to = notice_recipients(&mut *state.pg.lock().await, tenant_id).await?;
     if to.is_empty() {
         return Ok(());
     }
-    let calls = claim_notice(&mut *state.pg.lock().await, tenant_id, owners).await?;
+    let mut owners: HashMap<_, _> = owners.0.into_iter().zip(owners.1).collect();
+    let users = numbers.iter().map(|n| owners.remove(n)).collect();
+    let calls = claim_notice(&mut *state.pg.lock().await, tenant_id, numbers, users).await?;
     if calls.is_empty() {
         return Ok(());
     }
@@ -1018,11 +1033,9 @@ async fn notify_unlinked(state: &AppState, tenant_id: Uuid, owners: Pairs) -> Re
     Ok(())
 }
 
-/// 知らせの本文。番号ごとに一番新しい着信を 1 行 (新しい順、日本時間)。[`MAX_NOTICE_LINES`] を超えた番号は件数だけ
+/// 知らせの本文。着信ごとに 1 行 (新しい順、日本時間)。[`MAX_NOTICE_LINES`] を超えた着信は件数だけ。終わりに、名前の付け方の案内
 pub fn notice_text(mut calls: Vec<Unnamed>) -> String {
     calls.sort_by_key(|c| Reverse(c.started_at));
-    let mut seen = HashSet::new();
-    calls.retain(|c| seen.insert(c.number.clone()));
     let mut text = "【名前の付かない着信】\n".to_owned();
     for c in calls.iter().take(MAX_NOTICE_LINES) {
         // `2026-12-20 18:05` の月から後
@@ -1031,12 +1044,22 @@ pub fn notice_text(mut calls: Vec<Unnamed>) -> String {
             text.push(' ');
             text.push_str(part);
         }
-        text.push('\n');
+        text.push_str(if c.in_lineworks {
+            " (LINE WORKS にあり・社員と未結び付け)\n"
+        } else {
+            " (LINE WORKS に無い番号)\n"
+        });
     }
     if calls.len() > MAX_NOTICE_LINES {
         text.push_str(&format!("ほか {} 件\n", calls.len() - MAX_NOTICE_LINES));
     }
-    text + "\n管理画面の「血圧の通知」で社員と結び付けると、名前が付きます"
+    if calls.iter().any(|c| c.in_lineworks) {
+        text.push_str("\n管理画面の「血圧の通知」で社員と結び付けると、名前が付きます");
+    }
+    if calls.iter().any(|c| !c.in_lineworks) {
+        text.push_str("\n着信履歴の「電話帳に登録」で名前を付けると、次から知らせません");
+    }
+    text
 }
 
 /// LINE WORKS の Worker へ渡す
