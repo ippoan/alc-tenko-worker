@@ -107,8 +107,11 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   **かけてきた社員** (`employee_id`、alc-migrations 276) は、番号が新しく入った書き込みの後に `link` が引く: Service Binding `ALC_LINEWORKS` の
   by-phone (番号 → LINE WORKS の userId) → `bp_notify_settings` → 社員。社員の番号をこの DB に写さない。引けなくても記録は失敗にしない。結び付きを変えた直後 (10 分) は、
   着信が増えない履歴の取得でも引き直す。
+  **名前の付かない着信の知らせ** (`name_notified_at`、alc-migrations 277): 持ち主が LINE WORKS に居るのに社員と結び付いていない番号を、`notify_unlinked` が
+  notify のグループ「着信の名前なし」の人へ LINE WORKS で知らせる (同じ `ALC_LINEWORKS` の messages)。**同じ番号は 1 回だけ** (先に印 → 送信 → 全員に
+  失敗したら印を外す)。グループ・宛先が無ければ印も付けない。人が名前を書いた番号・dev の行は知らせない。宛先の id は repo に書かない。
   社員を消さない版 (v0.1.42 以前) へ戻すと、紐づいた着信の削除が 276 の CHECK で 500 になる。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・phone_calls_db 10・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・phone_calls_db 13・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。
