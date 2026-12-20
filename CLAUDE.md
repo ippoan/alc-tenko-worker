@@ -108,7 +108,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   by-phone (番号 → LINE WORKS の userId) → `bp_notify_settings` → 社員。社員の番号をこの DB に写さない。引けなくても記録は失敗にしない。結び付きを変えた直後 (10 分) は、
   着信が増えない履歴の取得でも引き直す。
   社員を消さない版 (v0.1.42 以前) へ戻すと、紐づいた着信の削除が 276 の CHECK で 500 になる。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・phone_calls_db 9・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・phone_calls_db 10・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。

@@ -18,7 +18,9 @@
 //! - `POST /tenko/phone-calls/history` — 携帯の中の着信履歴 (ESP32 の HISTORY) で、記録の無い着信だけを足す
 //!   (`{"added": 件数}`)。本文 `{"phone_mac", "calls": [{"started_at", "caller_number"?, "answered"}]}` (200 件まで。
 //!   超えたら `invalid_limit`)。同じ携帯で鳴り始めが前後 60 秒以内の行 (消したものも含む) が在れば記録済みとみなす。
-//!   通話の長さは携帯から取れないので、出た着信は `ended_at` が無い
+//!   通話の長さは携帯から取れないので、出た着信は `ended_at` が無い。
+//!   本文が `{"relink": true}` なら何も足さず、社員だけを引き直す (`{"added": 0, "linked": 付いた・変わった行数}`。LINE WORKS に
+//!   聞けなければ 502 `lineworks_unavailable`)。このときだけ、付いている社員も今の結び付きに付け替える (30 日以内の着信)
 //! - `PUT /tenko/phone-call-phones/{mac}` — 携帯の名前 `{"name"}`。空なら消す (204)
 //!
 //! ## かけてきた社員 (`employee_id`、alc-migrations 276)
@@ -115,8 +117,13 @@ pub struct HistoryCall {
 
 #[derive(Debug, Deserialize)]
 pub struct HistoryInput {
+    #[serde(default)]
     pub phone_mac: String,
+    #[serde(default)]
     pub calls: Vec<HistoryCall>,
+    /// 着信を足さずに、社員だけを引き直す (画面の「名前を取り直す」)
+    #[serde(default)]
+    pub relink: bool,
 }
 
 /// 一度に受ける携帯の履歴の件数 (ESP32 は着信・不在を 50 件ずつ送る)
@@ -275,10 +282,12 @@ pub mod sql {
          WHERE NOT EXISTS (SELECT 1 FROM alc_api.phone_calls c \
            WHERE c.tenant_id = $1 AND c.phone_mac = $2 \
              AND c.started_at BETWEEN h.at - interval '60 seconds' AND h.at + interval '60 seconds')";
-    /// 社員がまだ決まっていない番号 (足してから 7 日以内の行。携帯の履歴から足した古い着信も入る)
+    /// 引く番号。ふだん ($2 = false) は社員がまだ決まっていない、足してから 7 日以内の行 (携帯の履歴から足した古い着信も入る)。
+    /// 頼まれたとき ($2 = true) は、決まっていない行の全部と 30 日以内の着信
     pub const UNLINKED: &str = "SELECT DISTINCT caller_number FROM alc_api.phone_calls \
-         WHERE tenant_id = $1 AND deleted_at IS NULL AND employee_id IS NULL \
-           AND caller_number IS NOT NULL AND created_at > now() - interval '7 days'";
+         WHERE tenant_id = $1 AND deleted_at IS NULL AND caller_number IS NOT NULL \
+           AND ((employee_id IS NULL AND ($2 OR created_at > now() - interval '7 days')) \
+             OR ($2 AND started_at > now() - interval '30 days'))";
     /// 「社員 ⇔ LINE WORKS」の結び付きが、この 10 分の間に変わったか (携帯の履歴は 5 分おきに届くので、変えた後に必ず 1 回は当たる)
     pub const SETTINGS_CHANGED: &str = "SELECT EXISTS (SELECT 1 FROM alc_api.bp_notify_settings \
          WHERE tenant_id = $1 AND lineworks_user_id IS NOT NULL AND updated_at > now() - interval '10 minutes')";
@@ -287,8 +296,9 @@ pub mod sql {
          FROM unnest($2::text[], $3::text[]) AS o(number, user_id) \
          JOIN alc_api.bp_notify_settings s ON s.tenant_id = $1 AND s.lineworks_user_id = o.user_id \
          JOIN alc_api.employees e ON e.tenant_id = s.tenant_id AND e.id = s.employee_id AND e.deleted_at IS NULL \
-         WHERE c.tenant_id = $1 AND c.deleted_at IS NULL AND c.employee_id IS NULL \
-           AND c.caller_number = o.number AND c.created_at > now() - interval '7 days'";
+         WHERE c.tenant_id = $1 AND c.deleted_at IS NULL AND c.caller_number = o.number \
+           AND ((c.employee_id IS NULL AND ($4 OR c.created_at > now() - interval '7 days')) \
+             OR ($4 AND c.employee_id <> e.id AND c.started_at > now() - interval '30 days'))";
     pub const SET_PHONE: &str =
         "INSERT INTO alc_api.phone_call_phones (tenant_id, phone_mac, name) \
          VALUES ($1, $2, $3) ON CONFLICT (tenant_id, phone_mac) \
@@ -484,11 +494,14 @@ pub async fn add_history(
     .await
 }
 
-async fn unlinked(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<String>, Error> {
+async fn unlinked(pg: &mut PgClient, tenant_id: Uuid, all: bool) -> Result<Vec<String>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let rows = tx
-                .query_typed(sql::UNLINKED, &[(&tenant_id, Type::UUID)])
+                .query_typed(
+                    sql::UNLINKED,
+                    &[(&tenant_id, Type::UUID), (&all, Type::BOOL)],
+                )
                 .await?;
             Ok(rows.iter().map(|r| r.get(0)).collect())
         })
@@ -512,6 +525,7 @@ async fn set_employees(
     pg: &mut PgClient,
     tenant_id: Uuid,
     owners: Vec<Owner>,
+    all: bool,
 ) -> Result<u64, Error> {
     let (numbers, users): (Vec<_>, Vec<_>) =
         owners.into_iter().map(|o| (o.number, o.user_id)).unzip();
@@ -523,6 +537,7 @@ async fn set_employees(
                     (&tenant_id, Type::UUID),
                     (&numbers, Type::TEXT_ARRAY),
                     (&users, Type::TEXT_ARRAY),
+                    (&all, Type::BOOL),
                 ],
             )
             .await
@@ -553,8 +568,13 @@ impl From<&'static str> for LinkError {
 /// 社員がまだ決まっていない着信の番号を LINE WORKS のメンバーと突き合わせ、社員を残す。失敗はログに残すだけ
 /// (着信の記録は済んでいる)
 async fn link(state: &AppState, tenant_id: Uuid) {
-    match try_link(state, tenant_id).await {
-        Ok(()) => {}
+    let _ = logged_link(state, tenant_id, false).await;
+}
+
+/// 付いた・変わった行数。失敗はログに残して `None`
+async fn logged_link(state: &AppState, tenant_id: Uuid, all: bool) -> Option<u64> {
+    match try_link(state, tenant_id, all).await {
+        Ok(n) => return Some(n),
         Err(LinkError::Db(e)) => {
             state.db_fail("phone call link", &e);
         }
@@ -562,17 +582,17 @@ async fn link(state: &AppState, tenant_id: Uuid) {
             "tenko: phone call link failed: lineworks ({label})"
         )),
     }
+    None
 }
 
 /// 問い合わせの間は DB の lock も transaction も持たない
-async fn try_link(state: &AppState, tenant_id: Uuid) -> Result<(), LinkError> {
-    let numbers = unlinked(&mut *state.pg.lock().await, tenant_id).await?;
+async fn try_link(state: &AppState, tenant_id: Uuid, all: bool) -> Result<u64, LinkError> {
+    let numbers = unlinked(&mut *state.pg.lock().await, tenant_id, all).await?;
     if numbers.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let owners = ask_owners(state, tenant_id, numbers).await?;
-    set_employees(&mut *state.pg.lock().await, tenant_id, owners).await?;
-    Ok(())
+    Ok(set_employees(&mut *state.pg.lock().await, tenant_id, owners, all).await?)
 }
 
 async fn ask_owners(
@@ -778,6 +798,12 @@ async fn history_handler(
 ) -> Result<Response, Reject> {
     guard(&dev, &user)?;
     let Json(input) = input.map_err(|_| bad("invalid_body"))?;
+    if input.relink {
+        return match logged_link(&state, tenant_id, true).await {
+            Some(n) => Ok(Json(json!({ "added": 0, "linked": n })).into_response()),
+            None => Err(Reject(StatusCode::BAD_GATEWAY, "lineworks_unavailable")),
+        };
+    }
     if !valid_mac(&input.phone_mac) {
         return Err(bad("invalid_phone"));
     }

@@ -425,7 +425,7 @@ async fn rejects_bad_input_and_other_roles() {
             "invalid_phone",
         ),
         ("PUT", phone.as_str(), Some(json!({})), "invalid_body"),
-        ("POST", history, Some(json!({})), "invalid_body"),
+        ("POST", history, Some(json!({})), "invalid_phone"),
         (
             "POST",
             history,
@@ -671,6 +671,52 @@ async fn linking_an_employee_later_fills_past_calls() {
     // 付き終われば聞かない
     read().await;
     assert_eq!(fake.asked.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn relink_on_demand_fills_and_corrects() {
+    let (app, fake) = app_with_owners(owners(&[(A, "u-a")])).await;
+    let t = tenant().await;
+    let uri = format!("{CALLS}/history");
+    let relink = || send(&app, t, "POST", &uri, Some(json!({ "relink": true })));
+    let got = relink().await;
+    assert_eq!(
+        (got.status, got.json()),
+        (200, json!({ "added": 0, "linked": 0 }))
+    );
+    let wrong = linked_employee(t, "架空 太郎", "u-a").await;
+    let recent = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    let old = (chrono::Utc::now() - chrono::Duration::days(60)).to_rfc3339();
+    for at in [&recent, &old] {
+        let body = json!({ "started_at": at, "caller_number": A });
+        assert_eq!(send(&app, t, "POST", CALLS, Some(body)).await.status, 201);
+    }
+    let employees = || async {
+        calls(&app, t, "")
+            .await
+            .iter()
+            .map(|c| c["employee_id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(employees().await, [json!(wrong), json!(wrong)]);
+    // 結び付けの間違いを直した: 30 日以内の着信だけを付け替える
+    admin()
+        .await
+        .execute(
+            "DELETE FROM alc_api.bp_notify_settings WHERE tenant_id = $1",
+            &[&t],
+        )
+        .await
+        .unwrap();
+    let right = linked_employee(t, "架空 次郎", "u-a").await;
+    assert_eq!(relink().await.json(), json!({ "added": 0, "linked": 1 }));
+    assert_eq!(employees().await, [json!(right), json!(wrong)]);
+    *fake.answer.lock().unwrap() = Err("fetch");
+    let got = relink().await;
+    assert_eq!(
+        (got.status, got.json()),
+        (502, json!({ "error": "lineworks_unavailable" }))
+    );
 }
 
 #[tokio::test]
