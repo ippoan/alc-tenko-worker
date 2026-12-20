@@ -101,7 +101,10 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
 - **IT点呼の席の運行管理者の交代の記録** (`seat_managers.rs`、`/api/tenko/seat-manager-changes`、alc-migrations 247。追記だけの表):
   POST は**運行管理者席の鍵だけ** (席 = auth-worker が付ける `X-Device-Id`。直前と同じ人なら書かない)、GET は **admin だけ**
   (営業所は読む時点の `tenko_office_devices` で引く)。dev端末の席の行は `dev = true` で残す (dev の軸の RLS は持たない)。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
+- **携帯への電話の着信履歴** (`phone_calls.rs`、`/api/tenko/phone-calls`・`/api/tenko/phone-call-phones`、alc-migrations 275): どの口も**運行管理者席の鍵と admin だけ**。
+  自動の行 (`PUT`) は id を画面が決め、空いている欄だけを埋める (一度入った値と、人が書いた名前・メモは変えない)。`PATCH` は自動の行では名前とメモだけ。
+  **番号は個人情報なので、消すときは値ごと消す** (`DELETE`。どの携帯にいつ、だけを印付きで残す)。携帯の履歴の読み直し (`history`) や送り直しで戻さない。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・phone_calls_db 6・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。
