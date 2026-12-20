@@ -118,7 +118,11 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   **電話の時の位置** (一覧の `position`・`/{id}/positions`): `dtakologs` を読むだけで、着信に残さない (7 日以内だけ)。乗務員名の頭の `(社員番号)` で引く。
   `data_date_time` は TEXT なので、索引が効くよう **`::timestamptz` で列を包まず**同じ形の文字列で比べる (文を変えたら `alc_api_rt` の `EXPLAIN` で
   Index Cond に上限と下限が出るのを確かめる)。一覧で引けなくても一覧は返す。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・office_short_names_db 3・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 15・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
+- **検知器の測定の印** (`measurement_marks.rs`、`/api/tenko/measurement-marks`・`/lookup`、alc-migrations 280): どの口も**運行管理者席の鍵と admin だけ**。測定そのものは持たず、
+  人が付けた始業・中間・終業だけを残す (自動では付けない)。**旧検知機のアルコールの値を受けない・残さない** (本文の知らない欄は 400、`ref` は社員番号と時刻だけ)。着信の表には混ぜない。
+  dev の軸の RLS は持たず、`dev` の列で分ける (dev端末は本番の印を変えられない)。車両は `dtakologs` からその日の一番近い 1 行を SQL の中で選び、残さない。乗務員の当て方
+  (`driver_matches!`)・日数・時刻の形は `phone_calls.rs` と共用。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・measurement_marks_db 5・office_short_names_db 3・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 15・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。

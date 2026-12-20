@@ -19,6 +19,7 @@
 //! - [`filing`] — 点呼の届出・自動点呼機器の認定申請に差し込む値 (事業者ごとに 1 行。admin だけ)
 //! - [`filings`] — 点呼の届出の申請の下書きと到達番号 (admin だけ。営業所は点呼の営業所の写し。Refs ippoan/alc-app#676)
 //! - [`filing_archives`] — e-Gov で出した点呼の届出の申請データ (zip) の保管 (R2。admin だけ。置き場が無ければ 503)
+//! - [`measurement_marks`] — 検知器の測定に人が付ける始業・中間・終業の印と、測定の頃の車両 (運行管理者席の鍵と admin だけ)
 //! - [`offices`] — 点呼の営業所と、運行管理者・車両の所属 (自動点呼の判定で点呼の方法を決める。権限はテナントのヘッダーだけ)
 //! - [`companies`] — 点呼の事業者と営業所の振り分け (admin だけ。届出の値・申請済みの控えは事業者ごと。Refs ippoan/alc-app#676)
 //! - [`consignments`] — 事業者間遠隔点呼の受委託 (委託の営業所 → 受託の営業所・許可・期間。admin だけ)
@@ -49,6 +50,7 @@ pub mod filings;
 pub mod fire;
 pub mod it_pending;
 pub mod mail;
+pub mod measurement_marks;
 pub mod models;
 pub mod office_short_names;
 pub mod offices;
@@ -134,6 +136,7 @@ pub fn router() -> Router<AppState> {
         .merge(filing::router())
         .merge(filing_archives::router())
         .merge(filings::router())
+        .merge(measurement_marks::router())
         .merge(office_short_names::router())
         .merge(offices::router())
         .merge(phone_book::router())

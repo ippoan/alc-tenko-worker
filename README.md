@@ -48,6 +48,8 @@ ippoan/alc-measurements-worker へ移した。Refs ippoan/rust-alc-api#680)
 | `/api/tenko/phone-calls/{id}/positions` | GET | かけてきた社員の、鳴り始めの前後 60 分の車両の位置 `{points: [{at, latitude, longitude, address, speed, state, vehicle_name}]}` (7 日以内。社員が決まっていなければ空、着信が無ければ 404) |
 | `/api/tenko/phone-calls/phone-book` | GET・POST | 電話帳 (alc-migrations 278)。GET は `{entries: [{id, number, name, updated_at}]}` (名前の順)。POST は `{number, name}` → 201 `{id}` (同じ番号が在れば名前を書き換えて 200) |
 | `/api/tenko/phone-calls/phone-book/{id}` | DELETE | 電話帳の 1 件を行ごと消す (204、無ければ 404) |
+| `/api/tenko/measurement-marks` | PUT | 検知器の測定 1 件の点呼の印の置き換え (alc-migrations 280。運行管理者席の鍵と admin だけ)。`{source: "legacy"\|"session", ref, employee_code, measured_at, tenko_kinds}` (空なら消す。204)。`ref` は `session` = 点呼の id、`legacy` = `<社員番号> <YYYY/MM/DD HH:MM:SS>`。知らない欄は 400 (旧検知機のアルコールの値を受けない)。本番の印の在る測定へ dev端末から書くと 409 `conflict` |
+| `/api/tenko/measurement-marks/lookup` | POST | `{from, to, rows: [{employee_code, measured_at}]}` (8 日・500 件まで) → `{marks: [{source, ref, employee_code, employee_name, measured_at, tenko_kinds, vehicle}], vehicles: [{at, vehicle_name} か null]}`。`marks` は期間の中の印の付いた測定の全部、`vehicles` は rows と同じ順。車両は測った日 (日本時間) の一番近いデジタコの記録 (7 日以内) |
 | `/api/tenko/office-short-names` | GET・PUT | 営業所の略称 (alc-migrations 279。運行管理者席の鍵と admin だけ)。GET は在籍の社員の部門 `{offices: [{source, code, name, short_name}]}` (コードの順。`name`・`short_name` は無ければ null)。PUT は `{source: "ichiban_dept", code, short_name}` (20 文字まで。空なら消す。204) |
 | `/api/tenko/phone-call-phones/{mac}` | PUT | 携帯の名前 `{name}` (空なら消す。204) |
 | `/api/tenko/dashboard` | GET | ダッシュボード (件数と予定超過) |
