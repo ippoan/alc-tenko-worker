@@ -34,7 +34,7 @@ const SEARCH_PATH: &str = "-c search_path=alc_api,public";
 const PREPARE_LOCK: i64 = 1_012_683;
 
 /// 口の表 (読み取り専用のロールに SELECT だけ付ける)。乗務員情報の任意の項目の表 (労働時間・携行品・整備) と
-/// 点呼の電話の位置の表は入れない (読み取り専用のロールで、その項目が失敗する経路を通すため)
+/// 点呼の電話の位置の表・デジタコの位置の記録 (dtakologs) は入れない (読み取り専用のロールで、その項目が失敗する経路を通すため)
 pub const TABLES: &[&str] = &[
     "employees",
     "employee_health_baselines",
@@ -62,6 +62,7 @@ pub const TABLES: &[&str] = &[
     "tenko_seat_manager_changes",
     "phone_calls",
     "phone_call_phones",
+    "phone_book",
     "car_inspection",
 ];
 

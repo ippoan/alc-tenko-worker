@@ -90,7 +90,7 @@ async fn auto_calls_are_filled_in_and_never_overwritten() {
             "id": id, "source": "auto", "phone_mac": MAC, "caller_number": "0300000000",
             "caller_name": "架空 商店", "memo": "折り返す",
             "started_at": at(0), "answered_at": at(1), "ended_at": at(5), "dev": false,
-            "employee_id": null, "employee_name": null, "employee_code": null,
+            "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "book_name": null, "tenko_kinds": [], "position": null,
         })]
     );
 
@@ -169,7 +169,7 @@ async fn manual_calls_and_phone_names() {
         all[1],
         json!({
             "id": id, "source": "manual", "phone_mac": null, "caller_number": "+81-30-0000",
-            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false, "employee_id": null, "employee_name": null, "employee_code": null,
+            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false, "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "book_name": null, "tenko_kinds": [], "position": null,
         })
     );
     assert_eq!(calls(&app, t, "?limit=1").await.len(), 1);
@@ -378,6 +378,10 @@ async fn rejects_bad_input_and_other_roles() {
         (
             json!({ "started_at": at(0), "memo": "a\u{0}b" }),
             "invalid_text",
+        ),
+        (
+            json!({ "started_at": at(0), "tenko_kinds": ["pre", "x"] }),
+            "invalid_tenko_kinds",
         ),
         (
             json!({ "started_at": at(2), "answered_at": at(1) }),
