@@ -548,6 +548,18 @@ async fn linked_employee(t: Uuid, name: &str, user_id: &str) -> Uuid {
     id
 }
 
+/// 結び付きを、変えてから時間がたったことにする
+async fn age_settings(t: Uuid) {
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.bp_notify_settings SET updated_at = now() - interval '1 hour' WHERE tenant_id = $1",
+            &[&t],
+        )
+        .await
+        .unwrap();
+}
+
 const A: &str = "09000000001";
 const B: &str = "+819000000002";
 
@@ -589,6 +601,7 @@ async fn numbers_are_linked_to_employees() {
     assert_eq!(asked(), [json!([A])]);
     assert_eq!(of(&calls(&app, t, "").await, at(0)), linked);
 
+    age_settings(t).await;
     // 携帯の履歴から足した着信。削除済みの社員には結び付けない。何も足さなければ聞かない
     let history = json!({ "phone_mac": MAC, "calls": [
         { "started_at": at(10), "caller_number": A, "answered": true },
@@ -637,6 +650,27 @@ async fn numbers_are_linked_to_employees() {
         .get(0);
     assert_eq!(left, 0);
     assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn linking_an_employee_later_fills_past_calls() {
+    let (app, fake) = app_with_owners(owners(&[(A, "u-a")])).await;
+    let t = tenant().await;
+    let history = json!({ "phone_mac": MAC, "calls": [{ "started_at": at(0), "caller_number": A, "answered": true }] });
+    let uri = format!("{CALLS}/history");
+    let read = || send(&app, t, "POST", &uri, Some(history.clone()));
+    assert_eq!(read().await.json(), json!({ "added": 1 }));
+    assert_eq!(calls(&app, t, "").await[0]["employee_id"], Value::Null);
+    // 何も増えず、結び付きも変わっていなければ聞かない
+    read().await;
+    assert_eq!(fake.asked.lock().unwrap().len(), 1);
+    // 管理画面で結び付けた後は、着信が増えなくても付く
+    let a = linked_employee(t, "架空 太郎", "u-a").await;
+    assert_eq!(read().await.json(), json!({ "added": 0 }));
+    assert_eq!(calls(&app, t, "").await[0]["employee_id"], json!(a));
+    // 付き終われば聞かない
+    read().await;
+    assert_eq!(fake.asked.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
