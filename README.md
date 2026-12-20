@@ -44,7 +44,7 @@ ippoan/alc-measurements-worker へ移した。Refs ippoan/rust-alc-api#680)
 | `/api/tenko/seat-manager-changes` | GET・POST | IT点呼の席の運行管理者の交代の記録 (alc-migrations 247。追記だけ)。POST は運行管理者席の鍵だけ: 本文 `{employee_id, method: "code"\|"card"\|"vein"}`、席は `X-Device-Id`。直前と同じ人なら 200 `{changed: false}`、代われば 201 `{changed: true, id}`。`invalid_body`・`invalid_method`・`invalid_device`・`invalid_manager`。GET は admin だけ: `?office_id=&device_id=&from=&to=&limit=` (RFC 3339、limit 既定 200・上限 1000) → `{changes: [{id, device_id, offices: [{id, name}], employee: {id, name, code}, previous_employee, method, dev, created_at}]}` (新しい順)。`invalid_query`・`invalid_limit`・`invalid_device` |
 | `/api/tenko/phone-calls` | GET・POST | 携帯への電話の着信履歴 (alc-migrations 275。運行管理者席の鍵と admin だけ)。GET は `?from=&to=&limit=` → `{calls, phones}` (鳴り始めの新しい順。番号から分かった社員 `employee_id`・`employee_name`・`employee_code` 付き)。POST は手入力の 1 件 (201 `{id}`) |
 | `/api/tenko/phone-calls/{id}` | PUT・PATCH・DELETE | PUT は自動の 1 件 (id は画面が決める。空いている欄だけを埋める)・PATCH は書き直し (自動の行は名前とメモだけ)・DELETE は 1 件を消す (番号・名前・メモは値ごと消える) (どれも 204、無ければ 404) |
-| `/api/tenko/phone-calls/history` | POST | 携帯の中の着信履歴で、記録の無い着信だけを足す (200 `{added}`) |
+| `/api/tenko/phone-calls/history` | POST | 携帯の中の着信履歴で、記録の無い着信だけを足す (200 `{added}`)。`{relink:true}` なら社員だけを引き直す (`{added:0, linked}`) |
 | `/api/tenko/phone-call-phones/{mac}` | PUT | 携帯の名前 `{name}` (空なら消す。204) |
 | `/api/tenko/dashboard` | GET | ダッシュボード (件数と予定超過) |
 | `/api/tenko/daily-health-status` | GET | 日々の健康状態 (`?date=`、省略は JST の今日) |
