@@ -25,7 +25,7 @@
 //!
 //! 番号が入った書き込みの後に、[`link`] が LINE WORKS のメンバーの番号 (ippoan/alc-lineworks-worker の by-phone の口) と、血圧の通知の
 //! 設定 (`bp_notify_settings`) の「社員 ⇔ LINE WORKS」で引いて残す。1 人に決まらなければ空のまま。社員の番号の一覧はこちらに写さない。
-//! 引けなくても着信の記録は失敗にせず、足してから 7 日以内の行は次の着信のときに引き直す。一度決まった社員は変えない
+//! 引けなくても着信の記録は失敗にせず、足してから 7 日以内の行は次の着信のときと、結び付きを変えた直後の履歴の取得で引き直す。一度決まった社員は変えない
 //! (番号の持ち主が後で変わっても、過去の着信はそのまま)。着信を消す・手入力の番号を書き直すと、社員も消える。
 //!
 //! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_query`・`invalid_limit`・`invalid_phone`・`invalid_number`・
@@ -279,6 +279,9 @@ pub mod sql {
     pub const UNLINKED: &str = "SELECT DISTINCT caller_number FROM alc_api.phone_calls \
          WHERE tenant_id = $1 AND deleted_at IS NULL AND employee_id IS NULL \
            AND caller_number IS NOT NULL AND created_at > now() - interval '7 days'";
+    /// 「社員 ⇔ LINE WORKS」の結び付きが、この 10 分の間に変わったか (携帯の履歴は 5 分おきに届くので、変えた後に必ず 1 回は当たる)
+    pub const SETTINGS_CHANGED: &str = "SELECT EXISTS (SELECT 1 FROM alc_api.bp_notify_settings \
+         WHERE tenant_id = $1 AND lineworks_user_id IS NOT NULL AND updated_at > now() - interval '10 minutes')";
     /// 番号 ($2) の持ち主の LINE WORKS の userId ($3) から、社員を残す。問い合わせの間に消えた・番号が変わった・決まった行は触らない
     pub const LINK: &str = "UPDATE alc_api.phone_calls c SET employee_id = e.id, updated_at = now() \
          FROM unnest($2::text[], $3::text[]) AS o(number, user_id) \
@@ -488,6 +491,18 @@ async fn unlinked(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<String>, Err
                 .query_typed(sql::UNLINKED, &[(&tenant_id, Type::UUID)])
                 .await?;
             Ok(rows.iter().map(|r| r.get(0)).collect())
+        })
+    })
+    .await
+}
+
+async fn settings_changed(pg: &mut PgClient, tenant_id: Uuid) -> Result<bool, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let row = tx
+                .query_typed_one(sql::SETTINGS_CHANGED, &[(&tenant_id, Type::UUID)])
+                .await?;
+            Ok(row.get(0))
         })
     })
     .await
@@ -772,7 +787,12 @@ async fn history_handler(
     let got = add_history(&mut *state.pg.lock().await, tenant_id, input, dev.get()).await;
     Ok(match got {
         Ok(n) => {
-            if n > 0 {
+            // 着信が増えなくても、管理画面で社員を結び付けた直後なら引き直す (確かめられなければ今回は見送る)
+            if n > 0
+                || settings_changed(&mut *state.pg.lock().await, tenant_id)
+                    .await
+                    .unwrap_or(false)
+            {
                 link(&state, tenant_id).await;
             }
             Json(json!({ "added": n })).into_response()
