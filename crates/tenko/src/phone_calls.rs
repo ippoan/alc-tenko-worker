@@ -5,7 +5,7 @@
 //!
 //! - `GET /tenko/phone-calls?from=&to=&limit=` — 鳴り始めの新しい順。`{"calls": [{"id", "source", "phone_mac",
 //!   "caller_number", "caller_name", "memo", "started_at", "answered_at", "ended_at", "dev",
-//!   "employee_id", "employee_name", "employee_code", "employee_department", "book_name", "tenko_kinds",
+//!   "employee_id", "employee_name", "employee_code", "employee_department", "employee_office", "book_name", "tenko_kinds",
 //!   "position": {"at", "address", "speed", "vehicle_name"} | null}],
 //!   "phones": [{"phone_mac", "name"}], "dtako_updated_at": デジタコの位置の記録の一番新しい時刻 | null}`。`from` 以上・`to` 未満 (RFC 3339)、`limit` は既定 200・上限 1000
 //! - `PUT /tenko/phone-calls/{id}` — 自動の行。id は画面が着信ごとに決め、鳴り始め・番号が分かった・出た・終わったのたびに
@@ -203,6 +203,8 @@ pub struct Call {
     pub employee_code: Option<String>,
     /// 社員の営業所
     pub employee_department: Option<String>,
+    /// 営業所の略称 ([`crate::office_short_names`])
+    pub employee_office: Option<String>,
     /// 電話帳の名前
     pub book_name: Option<String>,
     pub tenko_kinds: Vec<String>,
@@ -365,15 +367,17 @@ pub fn check(input: CallInput) -> Result<CallInput, &'static str> {
 }
 
 pub mod sql {
+    use crate::office_short_names::short_name_join;
     use crate::phone_book::dial;
 
     /// 社員は、後から削除済みになっても紐づけ済みの行には名前を出す
     pub const LIST: &str = concat!(
         "SELECT c.id, c.source, c.phone_mac, c.caller_number, c.caller_name, c.memo, \
-         c.started_at, c.answered_at, c.ended_at, c.dev, c.employee_id, e.name, e.code, e.department, b.name, c.tenko_kinds \
+         c.started_at, c.answered_at, c.ended_at, c.dev, c.employee_id, e.name, e.code, e.department, b.name, c.tenko_kinds, s.short_name \
          FROM alc_api.phone_calls c \
-         LEFT JOIN alc_api.employees e ON e.tenant_id = c.tenant_id AND e.id = c.employee_id \
-         LEFT JOIN alc_api.phone_book b ON b.tenant_id = c.tenant_id AND b.number = ",
+         LEFT JOIN alc_api.employees e ON e.tenant_id = c.tenant_id AND e.id = c.employee_id ",
+        short_name_join!(),
+        " LEFT JOIN alc_api.phone_book b ON b.tenant_id = c.tenant_id AND b.number = ",
         dial!("c.caller_number"),
         " WHERE c.tenant_id = $1 AND c.deleted_at IS NULL \
            AND ($2::timestamptz IS NULL OR c.started_at >= $2) \
@@ -539,6 +543,7 @@ pub async fn list(
                     employee_department: r.get(13),
                     book_name: r.get(14),
                     tenko_kinds: r.get(15),
+                    employee_office: r.get(16),
                     position: None,
                 })
                 .collect();
