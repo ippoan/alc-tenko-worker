@@ -5,7 +5,8 @@
 //!
 //! - `GET /tenko/phone-calls?from=&to=&limit=` — 鳴り始めの新しい順。`{"calls": [{"id", "source", "phone_mac",
 //!   "caller_number", "caller_name", "memo", "started_at", "answered_at", "ended_at", "dev",
-//!   "employee_id", "employee_name", "employee_code"}],
+//!   "employee_id", "employee_name", "employee_code", "employee_department", "book_name", "tenko_kinds",
+//!   "position": {"at", "address", "speed", "vehicle_name"} | null}],
 //!   "phones": [{"phone_mac", "name"}]}`。`from` 以上・`to` 未満 (RFC 3339)、`limit` は既定 200・上限 1000
 //! - `PUT /tenko/phone-calls/{id}` — 自動の行。id は画面が着信ごとに決め、鳴り始め・番号が分かった・出た・終わったのたびに
 //!   同じ id で送る。本文 `{"phone_mac", "started_at", "caller_number"?, "answered_at"?, "ended_at"?}`。
@@ -13,6 +14,9 @@
 //! - `POST /tenko/phone-calls` — 手入力 (201)。本文 `{"started_at", "phone_mac"?, "caller_number"?, "caller_name"?, "memo"?,
 //!   "answered_at"?, "ended_at"?}`
 //! - `PATCH /tenko/phone-calls/{id}` — 書き直し。本文は POST と同じ形で全部の欄。**自動の行は名前とメモだけ**を書き換える
+//!   `"tenko_kinds"?` (何の点呼の電話か。`pre` = 始業・`mid` = 中間・`post` = 終業 の配列) は自動の行にも書け、送らなければ今のまま
+//! - `GET /tenko/phone-calls/{id}/positions` — かけてきた社員の、鳴り始めの前後 60 分の車両の位置 (時刻の順)。`{"points": [{"at",
+//!   "latitude", "longitude", "address", "speed", "state", "vehicle_name"}]}`。着信が無い・消した = 404
 //! - `DELETE /tenko/phone-calls/{id}` — 1 件を消す (204)。番号・名前・メモは DB からも値ごと消し、「どの携帯にいつ」だけを
 //!   印付きで残す (携帯の履歴を読み直しても戻らないように)
 //! - `POST /tenko/phone-calls/history` — 携帯の中の着信履歴 (ESP32 の HISTORY) で、記録の無い着信だけを足す
@@ -30,18 +34,24 @@
 //! 引けなくても着信の記録は失敗にせず、足してから 7 日以内の行は次の着信のときと、結び付きを変えた直後の履歴の取得で引き直す。一度決まった社員は変えない
 //! (番号の持ち主が後で変わっても、過去の着信はそのまま)。着信を消す・手入力の番号を書き直すと、社員も消える。
 //!
+//! ## 電話の時の位置と速度 (`position`・`positions`)
+//!
+//! デジタコの今の位置の記録 (`alc_api.dtakologs`。読むだけ) から、乗務員名の頭の `(社員番号)` で結び付ける ([`logs`])。一覧は前後 15 分で
+//! 一番近い 1 行。着信には残さないので、記録の在る 7 日以内の着信だけ。社員の決まっていない・社員番号の無い着信には無い。
+//! 一覧で引けなくても、一覧は返す (`position` は null)。
+//!
 //! ## 名前の付かない着信の知らせ (`name_notified_at`、alc-migrations 277)
 //!
 //! 番号の持ち主が LINE WORKS に居るのに社員と結び付いていない着信は、社員を引いた後に [`notify_unlinked`] が notify のグループ
 //! 「着信の名前なし」([`NOTICE_GROUP`]) の人へ LINE WORKS で 1 通にまとめて知らせる。グループ・宛先が無ければ送らない (印も付けない)。
 //! **同じ番号は 1 回だけ**: 先に印を付け、付けられた着信だけを送る。誰にも送れなければ印を外し、次の着信で送り直す。
-//! 人が名前を書いた番号・dev の行は知らせない。送れなくても、着信の記録と社員の結び付けの応答は変えない。
+//! 人が名前を書いた番号・電話帳 ([`crate::phone_book`]) に在る番号・dev の行は知らせない。送れなくても、着信の記録と社員の結び付けの応答は変えない。
 //!
 //! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_query`・`invalid_limit`・`invalid_phone`・`invalid_number`・
-//! `invalid_text` (名前 100 文字・メモ 2000 文字まで)・`invalid_time` (鳴り始め ≦ 出た ≦ 終わり)。
+//! `invalid_text` (名前 100 文字・メモ 2000 文字まで)・`invalid_time` (鳴り始め ≦ 出た ≦ 終わり)・`invalid_tenko_kinds`。
 //!
 //! dev端末 (`X-Device-Dev: 1`) の行は `dev = true` で残す。この表は dev の軸 (RLS) を持たない。
-//! 電話番号・名前・メモは個人情報なので、ログ・エラー応答は固定の語だけ。
+//! 電話番号・名前・メモ・位置は個人情報なので、ログ・エラー応答は固定の語だけ。
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -55,7 +65,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Utc};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -113,6 +123,16 @@ pub struct Unnamed {
 
 impl TxOutput for Unnamed {}
 
+/// 着信に付ける「何の点呼の電話か」(始業・中間・終業)。この順に並べる
+pub const TENKO_KINDS: [&str; 3] = ["pre", "mid", "post"];
+
+/// 位置を出す着信の古さの上限 (日。記録の残る長さ)
+pub const POSITION_DAYS: i64 = 7;
+/// 一覧に出す位置を探す幅 (鳴り始めの前後の分)
+const NEAR_MINUTES: i64 = 15;
+/// 1 件の着信の位置を出す幅 (鳴り始めの前後の分)
+const AROUND_MINUTES: i64 = 60;
+
 /// 一覧の既定の件数
 pub const DEFAULT_LIMIT: i64 = 200;
 /// 一覧の件数の上限
@@ -135,6 +155,8 @@ pub struct CallInput {
     pub memo: Option<String>,
     pub answered_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// [`TENKO_KINDS`] の幾つか (PATCH だけが書く。None = 今のまま)
+    pub tenko_kinds: Option<Vec<String>>,
 }
 
 /// 携帯の中の履歴 1 件
@@ -179,7 +201,51 @@ pub struct Call {
     pub employee_id: Option<Uuid>,
     pub employee_name: Option<String>,
     pub employee_code: Option<String>,
+    /// 社員の営業所
+    pub employee_department: Option<String>,
+    /// 電話帳の名前
+    pub book_name: Option<String>,
+    pub tenko_kinds: Vec<String>,
+    /// 鳴り始めに一番近い、車両の位置
+    pub position: Option<Position>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Position {
+    pub at: DateTime<Utc>,
+    /// GPS が取れていなければ None (車両は分かる)
+    pub address: Option<String>,
+    /// km/h
+    pub speed: f32,
+    pub vehicle_name: String,
+}
+
+/// 車両の位置の記録 1 行
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Point {
+    pub at: DateTime<Utc>,
+    /// 十進度。GPS が取れていなければ None
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub address: Option<String>,
+    /// km/h
+    pub speed: f32,
+    pub state: Option<String>,
+    pub vehicle_name: String,
+}
+
+/// 位置を引く社員番号と、時刻の範囲 (どちらの端も含む。記録と同じ [`log_time`] の形)
+#[derive(Debug, PartialEq)]
+pub struct Window {
+    code: String,
+    from: String,
+    to: String,
+}
+
+/// 何番目の [`Window`] のものかを付けた行
+struct Log(usize, Point);
+
+impl TxOutput for Log {}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Phone {
@@ -215,13 +281,59 @@ pub fn valid_number(s: &str) -> bool {
 }
 
 /// 前後の空白を除き、空なら None にする
-fn tidy(v: Option<String>) -> Option<String> {
+pub(crate) fn tidy(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// `max` 文字を超えるか、DB に入らない文字を含む
+pub(crate) fn too_long(s: &str, max: usize) -> bool {
+    s.chars().count() > max || s.contains('\0')
+}
+
+/// 位置の記録の時刻の形 (`2026-12-20T18:05:00+09:00`)
+fn log_time(t: DateTime<Utc>) -> String {
+    let jst = FixedOffset::east_opt(9 * 3600).expect("+09:00");
+    t.with_timezone(&jst)
+        .format("%Y-%m-%dT%H:%M:%S%:z")
+        .to_string()
+}
+
+/// 着信の前後 `minutes` 分の範囲。社員番号が無い・[`POSITION_DAYS`] より古い着信は None
+pub fn window(
+    started_at: DateTime<Utc>,
+    code: Option<&str>,
+    now: DateTime<Utc>,
+    minutes: i64,
+) -> Option<Window> {
+    let code = code.filter(|c| !c.is_empty())?;
+    (started_at >= now - Duration::days(POSITION_DAYS)).then(|| Window {
+        code: code.to_owned(),
+        from: log_time(started_at - Duration::minutes(minutes)),
+        to: log_time(started_at + Duration::minutes(minutes)),
+    })
+}
+
+/// 記録の緯度・経度 (度分の整数。`32156675` = 32 度 15.6675 分) を十進度に。0 は位置なし
+pub fn degrees(v: f64) -> Option<f64> {
+    let deg = (v / 1e6).trunc();
+    (v != 0.0).then(|| deg + (v - deg * 1e6) / 1e4 / 60.0)
 }
 
 /// 本文を整えて検める
 pub fn check(input: CallInput) -> Result<CallInput, &'static str> {
+    let kinds = input.tenko_kinds.as_deref().unwrap_or_default();
+    if kinds.iter().any(|k| !TENKO_KINDS.contains(&k.as_str())) {
+        return Err("invalid_tenko_kinds");
+    }
     let c = CallInput {
+        tenko_kinds: input.tenko_kinds.map(|kinds| {
+            let on = |k: &&str| kinds.iter().any(|v| v == k);
+            TENKO_KINDS
+                .into_iter()
+                .filter(on)
+                .map(str::to_owned)
+                .collect()
+        }),
         phone_mac: tidy(input.phone_mac),
         caller_number: tidy(input.caller_number),
         caller_name: tidy(input.caller_name),
@@ -234,11 +346,8 @@ pub fn check(input: CallInput) -> Result<CallInput, &'static str> {
     if c.caller_number.as_deref().is_some_and(|n| !valid_number(n)) {
         return Err("invalid_number");
     }
-    let too_long = |v: &Option<String>, max: usize| {
-        v.as_deref()
-            .is_some_and(|s| s.chars().count() > max || s.contains('\0'))
-    };
-    if too_long(&c.caller_name, 100) || too_long(&c.memo, 2000) {
+    let over = |v: &Option<String>, max: usize| v.as_deref().is_some_and(|s| too_long(s, max));
+    if over(&c.caller_name, 100) || over(&c.memo, 2000) {
         return Err("invalid_text");
     }
     let after_start = |t: Option<DateTime<Utc>>| t.is_none_or(|t| t >= c.started_at);
@@ -253,16 +362,33 @@ pub fn check(input: CallInput) -> Result<CallInput, &'static str> {
 }
 
 pub mod sql {
+    use crate::phone_book::dial;
+
     /// 社員は、後から削除済みになっても紐づけ済みの行には名前を出す
-    pub const LIST: &str =
+    pub const LIST: &str = concat!(
         "SELECT c.id, c.source, c.phone_mac, c.caller_number, c.caller_name, c.memo, \
-         c.started_at, c.answered_at, c.ended_at, c.dev, c.employee_id, e.name, e.code \
+         c.started_at, c.answered_at, c.ended_at, c.dev, c.employee_id, e.name, e.code, e.department, b.name, c.tenko_kinds \
          FROM alc_api.phone_calls c \
          LEFT JOIN alc_api.employees e ON e.tenant_id = c.tenant_id AND e.id = c.employee_id \
-         WHERE c.tenant_id = $1 AND c.deleted_at IS NULL \
+         LEFT JOIN alc_api.phone_book b ON b.tenant_id = c.tenant_id AND b.number = ",
+        dial!("c.caller_number"),
+        " WHERE c.tenant_id = $1 AND c.deleted_at IS NULL \
            AND ($2::timestamptz IS NULL OR c.started_at >= $2) \
            AND ($3::timestamptz IS NULL OR c.started_at < $3) \
-         ORDER BY c.started_at DESC, c.id DESC LIMIT $4";
+         ORDER BY c.started_at DESC, c.id DESC LIMIT $4"
+    );
+    /// 1 件の着信の鳴り始めと、社員番号
+    pub const CALLER: &str = "SELECT c.started_at, e.code FROM alc_api.phone_calls c \
+         LEFT JOIN alc_api.employees e ON e.tenant_id = c.tenant_id AND e.id = c.employee_id \
+         WHERE c.tenant_id = $1 AND c.id = $2 AND c.deleted_at IS NULL";
+    /// 位置の記録。$2 = 社員番号、$3・$4 = 時刻の範囲。`data_date_time` は文字列の列なので、索引が効くよう同じ形の文字列で比べる
+    pub const LOGS: &str = "SELECT w.n, l.data_date_time, l.gps_latitude, l.gps_longitude, \
+           NULLIF(concat(l.address_disp_p, l.address_disp_c), ''), l.speed, l.state, l.vehicle_name \
+         FROM unnest($2::text[], $3::text[], $4::text[]) WITH ORDINALITY AS w(code, t0, t1, n) \
+         JOIN alc_api.dtakologs l ON l.tenant_id = $1 \
+           AND l.data_date_time >= w.t0 AND l.data_date_time <= w.t1 \
+           AND starts_with(l.driver_name, '(' || w.code || ')') \
+         ORDER BY w.n, l.data_date_time, l.vehicle_cd";
     pub const PHONES: &str = "SELECT phone_mac, name FROM alc_api.phone_call_phones \
          WHERE tenant_id = $1 ORDER BY name, phone_mac";
     /// 自動の行: 無ければ足し、在れば空いている欄だけを埋める。時刻の前後が合わない値は入れない。
@@ -289,6 +415,7 @@ pub mod sql {
     pub const EDIT: &str =
         "WITH old AS (SELECT caller_number FROM alc_api.phone_calls WHERE tenant_id = $1 AND id = $2) \
          UPDATE alc_api.phone_calls SET caller_name = $3, memo = $4, updated_at = now(), \
+           tenko_kinds = COALESCE($10, tenko_kinds), \
            phone_mac = CASE source WHEN 'manual' THEN $5 ELSE phone_mac END, \
            caller_number = CASE source WHEN 'manual' THEN $6 ELSE caller_number END, \
            employee_id = CASE WHEN source = 'manual' AND caller_number IS DISTINCT FROM $6 \
@@ -303,7 +430,8 @@ pub mod sql {
            AND caller_number IS DISTINCT FROM (SELECT caller_number FROM old)";
     pub const DELETE: &str =
         "UPDATE alc_api.phone_calls SET deleted_at = now(), updated_at = now(), \
-           caller_number = NULL, caller_name = NULL, memo = NULL, employee_id = NULL \
+           caller_number = NULL, caller_name = NULL, memo = NULL, employee_id = NULL, \
+           tenko_kinds = '{}' \
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL";
     /// 携帯の履歴のうち、記録の無い着信だけを足す
     pub const ADD_HISTORY: &str = "INSERT INTO alc_api.phone_calls \
@@ -339,19 +467,24 @@ pub mod sql {
          WHERE g.tenant_id = $1 AND r.tenant_id = $1 AND g.name = $2 \
            AND r.enabled AND r.lineworks_user_id IS NOT NULL ORDER BY 1";
     /// 知らせる着信に印を付ける。$2・$3 は [`LINK`] と同じ。人が名前を書いた・知らせたかは番号ごとに見る
-    pub const CLAIM_NOTICE: &str = "UPDATE alc_api.phone_calls c SET name_notified_at = now() \
+    pub const CLAIM_NOTICE: &str = concat!(
+        "UPDATE alc_api.phone_calls c SET name_notified_at = now() \
          FROM unnest($2::text[], $3::text[]) AS o(number, user_id) \
          WHERE c.tenant_id = $1 AND c.caller_number = o.number AND c.deleted_at IS NULL \
            AND NOT c.dev AND c.employee_id IS NULL AND c.name_notified_at IS NULL \
            AND NOT EXISTS (SELECT 1 FROM alc_api.phone_calls p \
              WHERE p.tenant_id = $1 AND p.caller_number = o.number AND p.deleted_at IS NULL \
                AND (p.name_notified_at IS NOT NULL OR p.caller_name IS NOT NULL)) \
-           AND NOT EXISTS (SELECT 1 FROM alc_api.bp_notify_settings s \
+           AND NOT EXISTS (SELECT 1 FROM alc_api.phone_book b \
+             WHERE b.tenant_id = $1 AND b.number = ",
+        dial!("o.number"),
+        ") AND NOT EXISTS (SELECT 1 FROM alc_api.bp_notify_settings s \
              JOIN alc_api.employees e ON e.tenant_id = s.tenant_id AND e.id = s.employee_id \
              WHERE s.tenant_id = $1 AND s.lineworks_user_id = o.user_id AND e.deleted_at IS NULL) \
          RETURNING c.id, c.caller_number, c.started_at, \
            (SELECT n.name FROM alc_api.phone_call_phones n \
-             WHERE n.tenant_id = $1 AND n.phone_mac = c.phone_mac)";
+             WHERE n.tenant_id = $1 AND n.phone_mac = c.phone_mac)"
+    );
     pub const RELEASE_NOTICE: &str = "UPDATE alc_api.phone_calls SET name_notified_at = NULL \
          WHERE tenant_id = $1 AND id = ANY($2)";
     pub const SET_PHONE: &str =
@@ -396,6 +529,10 @@ pub async fn list(
                     employee_id: r.get(10),
                     employee_name: r.get(11),
                     employee_code: r.get(12),
+                    employee_department: r.get(13),
+                    book_name: r.get(14),
+                    tenko_kinds: r.get(15),
+                    position: None,
                 })
                 .collect();
             let phones = tx
@@ -411,6 +548,106 @@ pub async fn list(
         })
     })
     .await
+}
+
+/// 位置の記録を引く (範囲の順、その中は時刻の順)
+async fn logs(pg: &mut PgClient, tenant_id: Uuid, windows: Vec<Window>) -> Result<Vec<Log>, Error> {
+    if windows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut codes, mut from, mut to) = (Vec::new(), Vec::new(), Vec::new());
+    for w in windows {
+        codes.push(w.code);
+        from.push(w.from);
+        to.push(w.to);
+    }
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let rows = tx
+                .query_typed(
+                    sql::LOGS,
+                    &[
+                        (&tenant_id, Type::UUID),
+                        (&codes, Type::TEXT_ARRAY),
+                        (&from, Type::TEXT_ARRAY),
+                        (&to, Type::TEXT_ARRAY),
+                    ],
+                )
+                .await?;
+            Ok(rows
+                .iter()
+                .filter_map(|r| {
+                    let at = DateTime::parse_from_rfc3339(r.get(1)).ok()?;
+                    let point = Point {
+                        at: at.to_utc(),
+                        latitude: degrees(r.get(2)),
+                        longitude: degrees(r.get(3)),
+                        address: r.get(4),
+                        speed: r.get(5),
+                        state: r.get(6),
+                        vehicle_name: r.get(7),
+                    };
+                    Some(Log(r.get::<_, i64>(0) as usize - 1, point))
+                })
+                .collect())
+        })
+    })
+    .await
+}
+
+/// 着信の一覧に、鳴り始めに一番近い位置を足す
+pub async fn add_positions(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    calls: &mut [Call],
+    now: DateTime<Utc>,
+) -> Result<(), Error> {
+    let (index, windows): (Vec<_>, Vec<_>) = calls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let w = window(c.started_at, c.employee_code.as_deref(), now, NEAR_MINUTES)?;
+            Some((i, w))
+        })
+        .unzip();
+    for Log(n, p) in logs(pg, tenant_id, windows).await? {
+        let call = &mut calls[index[n]];
+        let gap = |at: DateTime<Utc>| (at - call.started_at).abs();
+        if call.position.as_ref().is_none_or(|q| gap(p.at) < gap(q.at)) {
+            call.position = Some(Position {
+                at: p.at,
+                address: p.address,
+                speed: p.speed,
+                vehicle_name: p.vehicle_name,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 1 件の着信の前後の位置 (None = 着信が無い・消した)
+pub async fn positions(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Option<Vec<Point>>, Error> {
+    let caller: Option<(DateTime<Utc>, Option<String>)> = pg
+        .tenant_tx(tenant_id, move |tx| {
+            Box::pin(async move {
+                let row = tx
+                    .query_typed_opt(sql::CALLER, &[(&tenant_id, Type::UUID), (&id, Type::UUID)])
+                    .await?;
+                Ok(row.map(|r| (r.get(0), r.get(1))))
+            })
+        })
+        .await?;
+    let Some((started_at, code)) = caller else {
+        return Ok(None);
+    };
+    let around = window(started_at, code.as_deref(), now, AROUND_MINUTES);
+    let found = logs(pg, tenant_id, around.into_iter().collect()).await?;
+    Ok(Some(found.into_iter().map(|Log(_, p)| p).collect()))
 }
 
 /// 自動の行を足す・埋める。この書き込みで番号が初めて入ったか (None = 別のテナントの id・手入力の行・消した行)
@@ -496,6 +733,7 @@ pub async fn edit(
                         (&c.started_at, Type::TIMESTAMPTZ),
                         (&c.answered_at, Type::TIMESTAMPTZ),
                         (&c.ended_at, Type::TIMESTAMPTZ),
+                        (&c.tenko_kinds, Type::TEXT_ARRAY),
                     ],
                 )
                 .await?;
@@ -828,12 +1066,13 @@ pub fn router() -> Router<AppState> {
             "/tenko/phone-calls/{id}",
             put(auto_handler).patch(edit_handler).delete(delete_handler),
         )
+        .route("/tenko/phone-calls/{id}/positions", get(positions_handler))
         .route("/tenko/phone-calls/history", post(history_handler))
         .route("/tenko/phone-call-phones/{mac}", put(phone_handler))
 }
 
 /// 断る理由 (status と固定の語)
-struct Reject(StatusCode, &'static str);
+pub(crate) struct Reject(StatusCode, &'static str);
 
 impl IntoResponse for Reject {
     fn into_response(self) -> Response {
@@ -841,12 +1080,12 @@ impl IntoResponse for Reject {
     }
 }
 
-fn bad(word: &'static str) -> Reject {
+pub(crate) fn bad(word: &'static str) -> Reject {
     Reject(StatusCode::BAD_REQUEST, word)
 }
 
 /// 運行管理者席の鍵か admin でなければ 403
-fn guard(dev: &DeviceDevSlot, user: &Option<Extension<AuthUser>>) -> Result<(), Reject> {
+pub(crate) fn guard(dev: &DeviceDevSlot, user: &Option<Extension<AuthUser>>) -> Result<(), Reject> {
     if dev.is_tenko_manager() || is_admin(user) {
         Ok(())
     } else {
@@ -859,13 +1098,17 @@ fn body(input: Result<Json<CallInput>, JsonRejection>) -> Result<CallInput, Reje
     check(input).map_err(bad)
 }
 
-fn path_id(id: Result<Path<Uuid>, PathRejection>) -> Result<Uuid, Reject> {
+pub(crate) fn path_id(id: Result<Path<Uuid>, PathRejection>) -> Result<Uuid, Reject> {
     id.map(|Path(id)| id)
         .map_err(|_| Reject(StatusCode::NOT_FOUND, "not_found"))
 }
 
+fn now(state: &AppState) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis((state.clock)()).unwrap_or_default()
+}
+
 /// 書いた行数の応答 (0 行なら 404)
-fn written(state: &AppState, stage: &'static str, got: Result<u64, Error>) -> Response {
+pub(crate) fn written(state: &AppState, stage: &'static str, got: Result<u64, Error>) -> Response {
     match got {
         Ok(0) => StatusCode::NOT_FOUND.into_response(),
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
@@ -886,9 +1129,9 @@ async fn written_call(
     written(state, stage, got.map(|row| row.map_or(0, |_| 1)))
 }
 
-type User = Option<Extension<AuthUser>>;
+pub(crate) type User = Option<Extension<AuthUser>>;
 type CallBody = Result<Json<CallInput>, JsonRejection>;
-type IdPath = Result<Path<Uuid>, PathRejection>;
+pub(crate) type IdPath = Result<Path<Uuid>, PathRejection>;
 
 async fn list_handler(
     State(state): State<AppState>,
@@ -904,9 +1147,30 @@ async fn list_handler(
         return Err(bad("invalid_limit"));
     }
     let mut pg = state.pg.lock().await;
-    Ok(match list(&mut pg, tenant_id, filter, limit).await {
-        Ok(l) => Json(l).into_response(),
-        Err(e) => state.db_fail("phone call list", &e).into_response(),
+    let mut got = match list(&mut pg, tenant_id, filter, limit).await {
+        Ok(l) => l,
+        Err(e) => return Ok(state.db_fail("phone call list", &e).into_response()),
+    };
+    if let Err(e) = add_positions(&mut pg, tenant_id, &mut got.calls, now(&state)).await {
+        state.db_fail("phone call position", &e);
+    }
+    Ok(Json(got).into_response())
+}
+
+async fn positions_handler(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Extension(dev): Extension<DeviceDevSlot>,
+    user: User,
+    id: IdPath,
+) -> Result<Response, Reject> {
+    guard(&dev, &user)?;
+    let id = path_id(id)?;
+    let got = positions(&mut *state.pg.lock().await, tenant_id, id, now(&state)).await;
+    Ok(match got {
+        Ok(Some(points)) => Json(json!({ "points": points })).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => state.db_fail("phone call positions", &e).into_response(),
     })
 }
 
@@ -1029,10 +1293,7 @@ async fn phone_handler(
     }
     let Json(input) = input.map_err(|_| bad("invalid_body"))?;
     let name = tidy(Some(input.name));
-    if name
-        .as_deref()
-        .is_some_and(|n| n.chars().count() > 100 || n.contains('\0'))
-    {
+    if name.as_deref().is_some_and(|n| too_long(n, 100)) {
         return Err(bad("invalid_text"));
     }
     let mut pg = state.pg.lock().await;
