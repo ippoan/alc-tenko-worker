@@ -1552,6 +1552,42 @@ async fn a_seat_needs_its_current_manager() {
     assert_eq!(setting(driver).await, None);
 }
 
+/// 番号の持ち主を聞かれている間に、席の運行管理者が退職する
+struct LeavesWhileAsked {
+    owners: Arc<FakeOwners>,
+    manager: Uuid,
+}
+
+impl PhoneOwners for LeavesWhileAsked {
+    fn post(&self, tenant: String, path: &'static str, body: String) -> BoxFuture<'_, Answer> {
+        Box::pin(async move {
+            leave(self.manager).await;
+            self.owners.post(tenant, path, body).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_manager_who_leaves_while_asking_cannot_link() {
+    let (app, owners) = app_with_owners(named_owner(A, "u-a", "架空 太郎")).await;
+    let (t, manager) = desk().await;
+    let driver = employee_as(t, "架空 太郎", &["driver"]).await;
+    let call = call_from(&app, t, Some(A)).await;
+    let asked = owners.asked.lock().unwrap().len();
+
+    let leaves = Arc::new(LeavesWhileAsked {
+        owners: owners.clone(),
+        manager,
+    });
+    let app = build_with(rt_client().await, None, Some(leaves));
+    let got = link_to(&app, t, &call, driver).await;
+    assert_eq!(word(&got), says(403, "no_seat_manager"));
+    // 持ち主を聞く所までは進んだ (書く直前の確かめで断った)
+    assert_eq!(owners.asked.lock().unwrap().len(), asked + 1);
+    assert_eq!(setting(driver).await, None);
+    assert!(link_changes(t).await.is_empty());
+}
+
 #[tokio::test]
 async fn a_link_needs_one_owner_and_a_live_employee() {
     let (app, fake) = app_with_owners(named_owner(A, "u-a", "架空 太郎")).await;
