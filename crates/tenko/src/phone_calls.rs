@@ -66,7 +66,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
-use chrono::{DateTime, Duration, FixedOffset, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Timelike, Utc};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -243,9 +243,9 @@ pub struct Point {
 /// 位置を引く社員番号と、時刻の範囲 (どちらの端も含む。記録と同じ [`log_time`] の形)
 #[derive(Debug, PartialEq)]
 pub struct Window {
-    code: String,
-    from: String,
-    to: String,
+    pub(crate) code: String,
+    pub(crate) from: String,
+    pub(crate) to: String,
 }
 
 /// 何番目の [`Window`] のものかを付けた行
@@ -298,27 +298,60 @@ pub(crate) fn too_long(s: &str, max: usize) -> bool {
     s.chars().count() > max || s.contains('\0')
 }
 
-/// 位置の記録の時刻の形 (`2026-12-20T18:05:00+09:00`)
-fn log_time(t: DateTime<Utc>) -> String {
-    let jst = FixedOffset::east_opt(9 * 3600).expect("+09:00");
-    t.with_timezone(&jst)
-        .format("%Y-%m-%dT%H:%M:%S%:z")
-        .to_string()
+pub(crate) fn in_jst(t: DateTime<Utc>) -> DateTime<FixedOffset> {
+    t.with_timezone(&FixedOffset::east_opt(9 * 3600).expect("+09:00"))
 }
 
-/// 着信の前後 `minutes` 分の範囲。社員番号が無い・[`POSITION_DAYS`] より古い着信は None
+/// 位置の記録の時刻の形 (`2026-12-20T18:05:00+09:00`)
+fn log_time(t: DateTime<Utc>) -> String {
+    in_jst(t).format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+}
+
+/// `at` の `before` 前から `after` 後までの範囲。社員番号が無い・`at` が [`POSITION_DAYS`] より古ければ None
+fn span(
+    at: DateTime<Utc>,
+    code: Option<&str>,
+    now: DateTime<Utc>,
+    before: Duration,
+    after: Duration,
+) -> Option<Window> {
+    let code = code.filter(|c| !c.is_empty())?;
+    (at >= now - Duration::days(POSITION_DAYS)).then(|| Window {
+        code: code.to_owned(),
+        from: log_time(at - before),
+        to: log_time(at + after),
+    })
+}
+
+/// 着信の前後 `minutes` 分の範囲
 pub fn window(
     started_at: DateTime<Utc>,
     code: Option<&str>,
     now: DateTime<Utc>,
     minutes: i64,
 ) -> Option<Window> {
-    let code = code.filter(|c| !c.is_empty())?;
-    (started_at >= now - Duration::days(POSITION_DAYS)).then(|| Window {
-        code: code.to_owned(),
-        from: log_time(started_at - Duration::minutes(minutes)),
-        to: log_time(started_at + Duration::minutes(minutes)),
-    })
+    let side = Duration::minutes(minutes);
+    span(started_at, code, now, side, side)
+}
+
+/// `at` の日 (日本時間) の 0:00:00 から 23:59:59 まで
+pub fn day_window(at: DateTime<Utc>, code: Option<&str>, now: DateTime<Utc>) -> Option<Window> {
+    let since = Duration::seconds(in_jst(at).num_seconds_from_midnight().into());
+    let last = Duration::seconds(24 * 3600 - 1);
+    span(at, code, now, since, last - since)
+}
+
+/// 点呼の印を [`TENKO_KINDS`] の順に揃える。知らない印が在れば Err
+pub(crate) fn tidy_kinds(kinds: &[String]) -> Result<Vec<String>, &'static str> {
+    if kinds.iter().any(|k| !TENKO_KINDS.contains(&k.as_str())) {
+        return Err("invalid_tenko_kinds");
+    }
+    let on = |k: &&str| kinds.iter().any(|v| v == k);
+    Ok(TENKO_KINDS
+        .into_iter()
+        .filter(on)
+        .map(str::to_owned)
+        .collect())
 }
 
 /// 記録の緯度・経度 (度分の整数。`32156675` = 32 度 15.6675 分) を十進度に。0 は位置なし
@@ -329,19 +362,8 @@ pub fn degrees(v: f64) -> Option<f64> {
 
 /// 本文を整えて検める
 pub fn check(input: CallInput) -> Result<CallInput, &'static str> {
-    let kinds = input.tenko_kinds.as_deref().unwrap_or_default();
-    if kinds.iter().any(|k| !TENKO_KINDS.contains(&k.as_str())) {
-        return Err("invalid_tenko_kinds");
-    }
     let c = CallInput {
-        tenko_kinds: input.tenko_kinds.map(|kinds| {
-            let on = |k: &&str| kinds.iter().any(|v| v == k);
-            TENKO_KINDS
-                .into_iter()
-                .filter(on)
-                .map(str::to_owned)
-                .collect()
-        }),
+        tenko_kinds: input.tenko_kinds.as_deref().map(tidy_kinds).transpose()?,
         phone_mac: tidy(input.phone_mac),
         caller_number: tidy(input.caller_number),
         caller_name: tidy(input.caller_name),
@@ -368,6 +390,14 @@ pub fn check(input: CallInput) -> Result<CallInput, &'static str> {
     }
     Ok(c)
 }
+
+/// 位置の記録 `l` が、社員番号 `w.code` の人のものか (乗務員名の頭の `(社員番号)`)
+macro_rules! driver_matches {
+    () => {
+        "starts_with(l.driver_name, '(' || w.code || ')')"
+    };
+}
+pub(crate) use driver_matches;
 
 pub mod sql {
     use crate::office_short_names::short_name_join;
@@ -396,13 +426,16 @@ pub mod sql {
          LEFT JOIN alc_api.employees e ON e.tenant_id = c.tenant_id AND e.id = c.employee_id \
          WHERE c.tenant_id = $1 AND c.id = $2 AND c.deleted_at IS NULL";
     /// 位置の記録。$2 = 社員番号、$3・$4 = 時刻の範囲。`data_date_time` は文字列の列なので、索引が効くよう同じ形の文字列で比べる
-    pub const LOGS: &str = "SELECT w.n, l.data_date_time, l.gps_latitude, l.gps_longitude, \
+    pub const LOGS: &str = concat!(
+        "SELECT w.n, l.data_date_time, l.gps_latitude, l.gps_longitude, \
            NULLIF(concat(l.address_disp_p, l.address_disp_c), ''), l.speed, NULLIF(l.all_state, ''), l.vehicle_name \
          FROM unnest($2::text[], $3::text[], $4::text[]) WITH ORDINALITY AS w(code, t0, t1, n) \
          JOIN alc_api.dtakologs l ON l.tenant_id = $1 \
            AND l.data_date_time >= w.t0 AND l.data_date_time <= w.t1 \
-           AND starts_with(l.driver_name, '(' || w.code || ')') \
-         ORDER BY w.n, l.data_date_time, l.vehicle_cd";
+           AND ",
+        driver_matches!(),
+        " ORDER BY w.n, l.data_date_time, l.vehicle_cd"
+    );
     pub const PHONES: &str = "SELECT phone_mac, name FROM alc_api.phone_call_phones \
          WHERE tenant_id = $1 ORDER BY name, phone_mac";
     /// 自動の行: 無ければ足し、在れば空いている欄だけを埋める。時刻の前後が合わない値は入れない。
@@ -1125,7 +1158,7 @@ pub fn router() -> Router<AppState> {
 }
 
 /// 断る理由 (status と固定の語)
-pub(crate) struct Reject(StatusCode, &'static str);
+pub(crate) struct Reject(pub(crate) StatusCode, pub(crate) &'static str);
 
 impl IntoResponse for Reject {
     fn into_response(self) -> Response {
@@ -1156,7 +1189,7 @@ pub(crate) fn path_id(id: Result<Path<Uuid>, PathRejection>) -> Result<Uuid, Rej
         .map_err(|_| Reject(StatusCode::NOT_FOUND, "not_found"))
 }
 
-fn now(state: &AppState) -> DateTime<Utc> {
+pub(crate) fn now(state: &AppState) -> DateTime<Utc> {
     DateTime::from_timestamp_millis((state.clock)()).unwrap_or_default()
 }
 

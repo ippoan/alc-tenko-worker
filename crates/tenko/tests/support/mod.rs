@@ -64,6 +64,7 @@ pub const TABLES: &[&str] = &[
     "phone_call_phones",
     "phone_book",
     "office_short_names",
+    "tenko_measurement_marks",
     "car_inspection",
 ];
 

@@ -118,6 +118,10 @@ path = "crates/tenko/src/phone_book.rs"
 [[files]]
 path = "crates/tenko/src/office_short_names.rs"
 
+# 検知器の測定の印と車両 (tests/measurement_marks_db.rs)
+[[files]]
+path = "crates/tenko/src/measurement_marks.rs"
+
 # 携帯への電話の着信履歴 (tests/phone_calls_db.rs。電話の時の位置は tests/phone_book_db.rs)
 [[files]]
 path = "crates/tenko/src/phone_calls.rs"
