@@ -107,9 +107,9 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   **かけてきた社員** (`employee_id`、alc-migrations 276) は、番号が新しく入った書き込みの後に `link` が引く: Service Binding `ALC_LINEWORKS` の
   by-phone (番号 → LINE WORKS の userId) → `bp_notify_settings` → 社員。社員の番号をこの DB に写さない。引けなくても記録は失敗にしない。結び付きを変えた直後 (10 分) は、
   着信が増えない履歴の取得でも引き直す。
-  **名前の付かない着信の知らせ** (`name_notified_at`、alc-migrations 277): 持ち主が LINE WORKS に居るのに社員と結び付いていない番号を、`notify_unlinked` が
-  notify のグループ「着信の名前なし」の人へ LINE WORKS で知らせる (同じ `ALC_LINEWORKS` の messages)。**同じ番号は 1 回だけ** (先に印 → 送信 → 全員に
-  失敗したら印を外す)。1 通に 20 番号まで (超えた分は「ほか N 件」。印は付く)。グループ・宛先が無ければ印も付けない。人が名前を書いた番号・電話帳に在る番号・dev の行は知らせない。宛先の id は repo に書かない。
+  **名前の付かない着信の知らせ** (`name_notified_at`、alc-migrations 277): 番号が在るのに社員と結び付かなかった着信 (LINE WORKS に無い番号も) を、`notify_unlinked` が
+  notify のグループ「着信の名前なし」の人へ LINE WORKS で知らせる (同じ `ALC_LINEWORKS` の messages)。**着信 1 件につき 1 回。同じ番号でも着信のたび** (先に印 → 送信 → 全員に
+  失敗したら印を外す)。足してから 7 日以内だけ。1 通に 20 件まで (超えた分は「ほか N 件」。印は付く)。グループ・宛先が無ければ印も付けない。人が名前を書いた番号・電話帳に在る番号・番号の無い着信・dev の行は知らせない。宛先の id は repo に書かない。
   社員を消さない版 (v0.1.42 以前) へ戻すと、紐づいた着信の削除が 276 の CHECK で 500 になる。
   **電話帳** (`phone_book.rs`、`/api/tenko/phone-calls/phone-book`、alc-migrations 278): 番号の揃え方は SQL の式 1 つ (`dial!`) だけ (Rust に写さない)。
   着信には写さず、一覧で結び付ける (`book_name`)。dev の軸は持たない。点呼の印 `tenko_kinds` (pre・mid・post) は PATCH だけが書き、送らなければ今のまま。
@@ -118,7 +118,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   **電話の時の位置** (一覧の `position`・`/{id}/positions`): `dtakologs` を読むだけで、着信に残さない (7 日以内だけ)。乗務員名の頭の `(社員番号)` で引く。
   `data_date_time` は TEXT なので、索引が効くよう **`::timestamptz` で列を包まず**同じ形の文字列で比べる (文を変えたら `alc_api_rt` の `EXPLAIN` で
   Index Cond に上限と下限が出るのを確かめる)。一覧で引けなくても一覧は返す。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・office_short_names_db 3・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 14・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・office_short_names_db 3・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 15・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。
