@@ -90,7 +90,7 @@ async fn auto_calls_are_filled_in_and_never_overwritten() {
             "id": id, "source": "auto", "phone_mac": MAC, "caller_number": "0300000000",
             "caller_name": "架空 商店", "memo": "折り返す",
             "started_at": at(0), "answered_at": at(1), "ended_at": at(5), "dev": false,
-            "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "position": null,
+            "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "lineworks_match": null, "position": null,
         })]
     );
 
@@ -169,7 +169,7 @@ async fn manual_calls_and_phone_names() {
         all[1],
         json!({
             "id": id, "source": "manual", "phone_mac": null, "caller_number": "+81-30-0000",
-            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false, "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "position": null,
+            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false, "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "lineworks_match": null, "position": null,
         })
     );
     assert_eq!(calls(&app, t, "?limit=1").await.len(), 1);
@@ -564,6 +564,14 @@ fn owners(pairs: &[(&str, &str)]) -> Answer {
     Ok((200, json!({ "users": users }).to_string().into_bytes()))
 }
 
+/// 2 人以上が同じ番号 (`shared`) も返す、今の応答
+fn owners_and_shared(pairs: &[(&str, &str)], shared: &[&str]) -> Answer {
+    let (status, body) = owners(pairs)?;
+    let mut body: Value = serde_json::from_slice(&body).unwrap();
+    body["shared"] = json!(shared);
+    Ok((status, body.to_string().into_bytes()))
+}
+
 async fn app_with_owners(answer: Answer) -> (App, Arc<FakeOwners>) {
     let fake = Arc::new(FakeOwners {
         asked: Mutex::default(),
@@ -878,7 +886,7 @@ fn notice_lists_up_to_20_calls() {
             number: format!("0900000000{}", i % 2),
             started_at: at(i).parse().unwrap(),
             phone: None,
-            in_lineworks: false,
+            lineworks_match: None,
         };
         notice_text((1..=n).map(call).collect())
     };
@@ -1193,4 +1201,120 @@ async fn failed_notices_are_retried_and_renumbering_clears_the_mark() {
             t.to_string(),
         ],
     );
+}
+
+#[tokio::test]
+async fn calls_tell_whether_the_number_is_in_lineworks() {
+    const OUTSIDE: &str = "0300000000";
+    let (app, fake) = app_with_owners(Err("fetch")).await;
+    let (t, other) = (tenant().await, tenant().await);
+    let found = |t: Uuid| {
+        let app = &app;
+        async move {
+            let rows = calls(app, t, "").await;
+            rows.iter()
+                .map(|c| c["lineworks_match"].clone())
+                .collect::<Vec<_>>()
+        }
+    };
+    let answer = |a: Answer| *fake.answer.lock().unwrap() = a;
+    let relink = |t: Uuid| {
+        let body = json!({ "relink": true });
+        let app = &app;
+        async move {
+            let uri = format!("{CALLS}/history");
+            send(app, t, "POST", &uri, Some(body)).await.status
+        }
+    };
+    // 引けなければ付かない。番号の無い着信は聞かない
+    let mut ids = Vec::new();
+    for (min, number) in [(3, Some(A)), (2, Some(B)), (1, Some(OUTSIDE)), (0, None)] {
+        let body = json!({ "started_at": at(min), "caller_number": number });
+        ids.push(post_call(&app, t, body).await);
+    }
+    let theirs = json!({ "started_at": at(0), "caller_number": B });
+    post_call(&app, other, theirs).await;
+    let null = Value::Null;
+    assert_eq!(found(t).await, vec![null.clone(); 4]);
+
+    // 1 人・2 人以上・居ない。別のテナントの同じ番号は変わらない
+    let now = owners_and_shared(&[(A, "u-a")], &[B]);
+    answer(now.clone());
+    assert_eq!(relink(t).await, 200);
+    let three = vec![json!("one"), json!("many"), json!("none"), null.clone()];
+    assert_eq!(found(t).await, three);
+    assert_eq!(found(other).await, vec![null.clone()]);
+
+    // 引けなかった回・持ち主の決まらない理由の分からない古い応答では変えない
+    for (a, status) in [(Err("fetch"), 502), (owners(&[(A, "u-a")]), 200)] {
+        answer(a);
+        assert_eq!(relink(t).await, status);
+        assert_eq!(found(t).await, three);
+    }
+    // 変わったら付け直す。社員と結び付いた着信も同じ
+    linked_employee(t, "架空 太郎", "u-a").await;
+    answer(owners_and_shared(&[(A, "u-a"), (B, "u-b")], &[OUTSIDE]));
+    assert_eq!(relink(t).await, 200);
+    let next = vec![json!("one"), json!("one"), json!("many"), null.clone()];
+    assert_eq!(found(t).await, next);
+
+    // 名前だけの書き直しでは変わらず、番号を変えたら外れる。消したら値も残らない
+    answer(Err("fetch"));
+    let uri = |i: usize| format!("{CALLS}/{}", ids[i]);
+    for (number, want) in [(B, json!("one")), ("0311111111", null.clone())] {
+        let body = json!({ "started_at": at(2), "caller_number": number, "memo": "用件" });
+        let got = send(&app, t, "PATCH", &uri(1), Some(body)).await;
+        assert_eq!(got.status, 204);
+        assert_eq!(found(t).await[1], want);
+    }
+    assert_eq!(send(&app, t, "DELETE", &uri(2), None).await.status, 204);
+    let left: Vec<Option<String>> = admin()
+        .await
+        .query(
+            "SELECT lineworks_match FROM alc_api.phone_calls WHERE tenant_id = $1 AND deleted_at IS NOT NULL",
+            &[&t],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(left, [None]);
+    let secrets = [A, B, OUTSIDE, "u-a", "架空"].map(str::to_owned);
+    assert_logs_clean(&app, &secrets);
+}
+
+#[tokio::test]
+async fn shared_numbers_are_noticed_as_such_even_if_the_match_is_not_saved() {
+    let (app, fake) = app_with_owners(owners_and_shared(&[], &[B])).await;
+    let t = tenant().await;
+    notice_member(t, notify_group(t, NOTICE_GROUP).await, "u-boss", true).await;
+    const SHARED: &str = "(LINE WORKS で 2 人以上が同じ番号)";
+    const TO_FIX: &str = "\nLINE WORKS の番号を 1 人だけに直すと、社員と結び付けられます";
+    post_call(&app, t, json!({ "started_at": at(0), "caller_number": B })).await;
+    let line = format!("12/01 10:00 {B} {SHARED}\n");
+    assert_eq!(fake.take_sent()[0].1, notice(&line, TO_FIX));
+    assert_eq!(calls(&app, t, "").await[0]["lineworks_match"], "many");
+
+    // 残せなくても (この番号だけ付けられなくする)、着信の記録と知らせは変わらない
+    const STUCK: &str = "08088888888";
+    admin()
+        .await
+        .batch_execute(&format!(
+            "ALTER TABLE alc_api.phone_calls ADD CONSTRAINT test_stuck_match \
+             CHECK (caller_number <> '{STUCK}' OR lineworks_match IS NULL) NOT VALID"
+        ))
+        .await
+        .unwrap();
+    post_call(
+        &app,
+        t,
+        json!({ "started_at": at(1), "caller_number": STUCK }),
+    )
+    .await;
+    let line = format!("12/01 10:01 {STUCK} {OUT}\n");
+    assert_eq!(fake.take_sent()[0].1, notice(&line, TO_BOOK));
+    let logs = app.logs();
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0].starts_with("tenko: phone call lineworks match failed: db ("));
 }

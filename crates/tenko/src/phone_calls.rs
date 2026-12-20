@@ -6,7 +6,7 @@
 //! - `GET /tenko/phone-calls?from=&to=&limit=` — 鳴り始めの新しい順。`{"calls": [{"id", "source", "phone_mac",
 //!   "caller_number", "caller_name", "memo", "started_at", "answered_at", "ended_at", "dev",
 //!   "employee_id", "employee_name", "employee_code", "employee_department", "employee_office", "book_name", "tenko_kinds",
-//!   "position": {"at", "address", "speed", "vehicle_name"} | null}],
+//!   "lineworks_match": "none" | "one" | "many" | null, "position": {"at", "address", "speed", "vehicle_name"} | null}],
 //!   "phones": [{"phone_mac", "name"}], "dtako_updated_at": デジタコの位置の記録の一番新しい時刻 | null}`。`from` 以上・`to` 未満 (RFC 3339)、`limit` は既定 200・上限 1000
 //! - `PUT /tenko/phone-calls/{id}` — 自動の行。id は画面が着信ごとに決め、鳴り始め・番号が分かった・出た・終わったのたびに
 //!   同じ id で送る。本文 `{"phone_mac", "started_at", "caller_number"?, "answered_at"?, "ended_at"?}`。
@@ -33,6 +33,10 @@
 //! 設定 (`bp_notify_settings`) の「社員 ⇔ LINE WORKS」で引いて残す。1 人に決まらなければ空のまま。社員の番号の一覧はこちらに写さない。
 //! 引けなくても着信の記録は失敗にせず、足してから 7 日以内の行は次の着信のときと、結び付きを変えた直後の履歴の取得で引き直す。一度決まった社員は変えない
 //! (番号の持ち主が後で変わっても、過去の着信はそのまま)。着信を消す・手入力の番号を書き直すと、社員も消える。
+//!
+//! **番号が LINE WORKS に在ったか** (`lineworks_match`、alc-migrations 281) も、引くたびに番号ごとに残す: `none` = 居ない /
+//! `one` = 1 人 / `many` = 2 人以上が同じ番号 / NULL = まだ引いていない。誰の番号か (userId) は残さない。引けなかった回は変えない。
+//! 着信を消す・番号を書き直すと NULL に戻る。
 //!
 //! ## 電話の時の位置と速度 (`position`・`positions`)
 //!
@@ -103,6 +107,20 @@ pub const MAX_NOTICE_LINES: usize = 20;
 #[derive(Deserialize)]
 struct Owners {
     users: Vec<Owner>,
+    /// 2 人以上が同じ番号 (送ったまま)。古い alc-lineworks の応答には無い
+    shared: Option<Vec<String>>,
+}
+
+impl Owners {
+    /// 番号が LINE WORKS に在ったか ([`Call::lineworks_match`])。`shared` の無い応答では、持ち主の決まらない番号が
+    /// 「居ない」のか「2 人以上」なのか分からないので None
+    fn lineworks_match(&self, number: &str) -> Option<&'static str> {
+        if self.users.iter().any(|o| o.number == number) {
+            return Some("one");
+        }
+        let many = self.shared.as_ref()?.iter().any(|n| n == number);
+        Some(if many { "many" } else { "none" })
+    }
 }
 
 /// 番号 (送ったまま) と、持ち主の LINE WORKS の userId
@@ -120,8 +138,8 @@ pub struct Unnamed {
     pub started_at: DateTime<Utc>,
     /// 携帯に付けた名前
     pub phone: Option<String>,
-    /// 番号の持ち主が LINE WORKS に居るか (持ち主が 1 人に決まらない番号も「居ない」になる)
-    pub in_lineworks: bool,
+    /// [`Call::lineworks_match`] と同じ
+    pub lineworks_match: Option<String>,
 }
 
 impl TxOutput for Unnamed {}
@@ -211,6 +229,8 @@ pub struct Call {
     /// 電話帳の名前
     pub book_name: Option<String>,
     pub tenko_kinds: Vec<String>,
+    /// 番号が LINE WORKS に在ったか (最後に引いた結果。`none`・`one`・`many`)。まだ引いていなければ None
+    pub lineworks_match: Option<String>,
     /// 鳴り始めに一番近い、車両の位置
     pub position: Option<Position>,
 }
@@ -406,7 +426,7 @@ pub mod sql {
     /// 社員は、後から削除済みになっても紐づけ済みの行には名前を出す
     pub const LIST: &str = concat!(
         "SELECT c.id, c.source, c.phone_mac, c.caller_number, c.caller_name, c.memo, \
-         c.started_at, c.answered_at, c.ended_at, c.dev, c.employee_id, e.name, e.code, e.department, b.name, c.tenko_kinds, s.short_name \
+         c.started_at, c.answered_at, c.ended_at, c.dev, c.employee_id, e.name, e.code, e.department, b.name, c.tenko_kinds, s.short_name, c.lineworks_match \
          FROM alc_api.phone_calls c \
          LEFT JOIN alc_api.employees e ON e.tenant_id = c.tenant_id AND e.id = c.employee_id ",
         short_name_join!(),
@@ -458,7 +478,7 @@ pub mod sql {
     pub const INSERT_MANUAL: &str = "INSERT INTO alc_api.phone_calls \
          (tenant_id, source, phone_mac, caller_number, caller_name, memo, started_at, answered_at, ended_at, dev) \
          VALUES ($1, 'manual', $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id";
-    /// 書き直し。自動の行は名前とメモだけ。番号が変わったら社員と、知らせた印を外す。返すのは「別の番号が入ったか」
+    /// 書き直し。自動の行は名前とメモだけ。番号が変わったら社員・LINE WORKS に在ったか・知らせた印を外す。返すのは「別の番号が入ったか」
     pub const EDIT: &str =
         "WITH old AS (SELECT caller_number FROM alc_api.phone_calls WHERE tenant_id = $1 AND id = $2) \
          UPDATE alc_api.phone_calls SET caller_name = $3, memo = $4, updated_at = now(), \
@@ -469,6 +489,8 @@ pub mod sql {
              THEN NULL ELSE employee_id END, \
            name_notified_at = CASE WHEN source = 'manual' AND caller_number IS DISTINCT FROM $6 \
              THEN NULL ELSE name_notified_at END, \
+           lineworks_match = CASE WHEN source = 'manual' AND caller_number IS DISTINCT FROM $6 \
+             THEN NULL ELSE lineworks_match END, \
            started_at = CASE source WHEN 'manual' THEN $7 ELSE started_at END, \
            answered_at = CASE source WHEN 'manual' THEN $8 ELSE answered_at END, \
            ended_at = CASE source WHEN 'manual' THEN $9 ELSE ended_at END \
@@ -478,7 +500,7 @@ pub mod sql {
     pub const DELETE: &str =
         "UPDATE alc_api.phone_calls SET deleted_at = now(), updated_at = now(), \
            caller_number = NULL, caller_name = NULL, memo = NULL, employee_id = NULL, \
-           tenko_kinds = '{}' \
+           tenko_kinds = '{}', lineworks_match = NULL \
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL";
     /// 携帯の履歴のうち、記録の無い着信だけを足す
     pub const ADD_HISTORY: &str = "INSERT INTO alc_api.phone_calls \
@@ -506,6 +528,12 @@ pub mod sql {
          WHERE c.tenant_id = $1 AND c.deleted_at IS NULL AND c.caller_number = o.number \
            AND ((c.employee_id IS NULL AND ($4 OR c.created_at > now() - interval '7 days')) \
              OR ($4 AND c.employee_id <> e.id AND c.started_at > now() - interval '30 days'))";
+    /// 番号 ($2) が LINE WORKS に在ったか ($3) を、その番号の着信の全部に残す。分からない番号・変わらない行は触らない
+    pub const SET_MATCH: &str =
+        "UPDATE alc_api.phone_calls c SET lineworks_match = o.found, updated_at = now() \
+         FROM unnest($2::text[], $3::text[]) AS o(number, found) \
+         WHERE c.tenant_id = $1 AND c.deleted_at IS NULL AND c.caller_number = o.number \
+           AND c.lineworks_match IS DISTINCT FROM o.found AND o.found IS NOT NULL";
     /// 名前の付かない着信を知らせる宛先 ($2 = グループの名前)
     pub const NOTICE_RECIPIENTS: &str = "SELECT DISTINCT r.lineworks_user_id \
          FROM alc_api.notify_groups g \
@@ -513,11 +541,12 @@ pub mod sql {
          JOIN alc_api.notify_recipients r ON r.id = m.recipient_id \
          WHERE g.tenant_id = $1 AND r.tenant_id = $1 AND g.name = $2 \
            AND r.enabled AND r.lineworks_user_id IS NOT NULL ORDER BY 1";
-    /// 知らせる着信に印を付ける。$2 = 引いた番号の全部、$3 = その持ち主の LINE WORKS の userId (居なければ NULL)。
+    /// 知らせる着信に印を付ける。$2 = 引いた番号の全部、$3 = その持ち主の LINE WORKS の userId (居なければ NULL)、
+    /// $4 = 番号が LINE WORKS に在ったか。
     /// 知らせたかは着信ごとに、人が名前を書いたかは番号ごとに見る。問い合わせの間に入った、社員の居る番号の着信は除く
     pub const CLAIM_NOTICE: &str = concat!(
         "UPDATE alc_api.phone_calls c SET name_notified_at = now() \
-         FROM unnest($2::text[], $3::text[]) AS o(number, user_id) \
+         FROM unnest($2::text[], $3::text[], $4::text[]) AS o(number, user_id, found) \
          WHERE c.tenant_id = $1 AND c.caller_number = o.number AND c.deleted_at IS NULL \
            AND NOT c.dev AND c.employee_id IS NULL AND c.name_notified_at IS NULL \
            AND c.created_at > now() - interval '7 days' \
@@ -533,7 +562,7 @@ pub mod sql {
          RETURNING c.id, c.caller_number, c.started_at, \
            (SELECT n.name FROM alc_api.phone_call_phones n \
              WHERE n.tenant_id = $1 AND n.phone_mac = c.phone_mac), \
-           o.user_id IS NOT NULL"
+           o.found"
     );
     pub const RELEASE_NOTICE: &str = "UPDATE alc_api.phone_calls SET name_notified_at = NULL \
          WHERE tenant_id = $1 AND id = ANY($2)";
@@ -583,6 +612,7 @@ pub async fn list(
                     book_name: r.get(14),
                     tenko_kinds: r.get(15),
                     employee_office: r.get(16),
+                    lineworks_match: r.get(17),
                     position: None,
                 })
                 .collect();
@@ -886,6 +916,31 @@ async fn settings_changed(pg: &mut PgClient, tenant_id: Uuid) -> Result<bool, Er
 /// 番号と、その持ち主の LINE WORKS の userId (同じ順の 2 列)
 type Pairs = (Vec<String>, Vec<String>);
 
+/// 引いた番号と同じ順の、[`Call::lineworks_match`]
+type Matches = Vec<Option<&'static str>>;
+
+async fn set_matches(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    numbers: Vec<String>,
+    matches: Matches,
+) -> Result<u64, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            tx.execute_typed(
+                sql::SET_MATCH,
+                &[
+                    (&tenant_id, Type::UUID),
+                    (&numbers, Type::TEXT_ARRAY),
+                    (&matches, Type::TEXT_ARRAY),
+                ],
+            )
+            .await
+        })
+    })
+    .await
+}
+
 async fn set_employees(
     pg: &mut PgClient,
     tenant_id: Uuid,
@@ -929,6 +984,7 @@ async fn claim_notice(
     tenant_id: Uuid,
     numbers: Vec<String>,
     users: Vec<Option<String>>,
+    matches: Matches,
 ) -> Result<Vec<Unnamed>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
@@ -939,6 +995,7 @@ async fn claim_notice(
                         (&tenant_id, Type::UUID),
                         (&numbers, Type::TEXT_ARRAY),
                         (&users, Type::TEXT_ARRAY),
+                        (&matches, Type::TEXT_ARRAY),
                     ],
                 )
                 .await?;
@@ -949,7 +1006,7 @@ async fn claim_notice(
                     number: r.get(1),
                     started_at: r.get(2),
                     phone: r.get(3),
-                    in_lineworks: r.get(4),
+                    lineworks_match: r.get(4),
                 })
                 .collect())
         })
@@ -1016,8 +1073,24 @@ async fn try_link(state: &AppState, tenant_id: Uuid, all: bool) -> Result<u64, L
         return Ok(0);
     }
     let owners = ask_owners(state, tenant_id, numbers.clone()).await?;
+    let matches: Matches = numbers.iter().map(|n| owners.lineworks_match(n)).collect();
+    let owners: Pairs = owners
+        .users
+        .into_iter()
+        .map(|o| (o.number, o.user_id))
+        .unzip();
     let linked = set_employees(&mut *state.pg.lock().await, tenant_id, owners.clone(), all).await?;
-    if let Err(e) = notify_unlinked(state, tenant_id, numbers, owners).await {
+    let saved = set_matches(
+        &mut *state.pg.lock().await,
+        tenant_id,
+        numbers.clone(),
+        matches.clone(),
+    )
+    .await;
+    if let Err(e) = saved {
+        state.db_fail("phone call lineworks match", &e);
+    }
+    if let Err(e) = notify_unlinked(state, tenant_id, numbers, owners, matches).await {
         state.db_fail("phone call notice", &e);
     }
     Ok(linked)
@@ -1029,6 +1102,7 @@ async fn notify_unlinked(
     tenant_id: Uuid,
     numbers: Vec<String>,
     owners: Pairs,
+    matches: Matches,
 ) -> Result<(), Error> {
     let to = notice_recipients(&mut *state.pg.lock().await, tenant_id).await?;
     if to.is_empty() {
@@ -1036,7 +1110,14 @@ async fn notify_unlinked(
     }
     let mut owners: HashMap<_, _> = owners.0.into_iter().zip(owners.1).collect();
     let users = numbers.iter().map(|n| owners.remove(n)).collect();
-    let calls = claim_notice(&mut *state.pg.lock().await, tenant_id, numbers, users).await?;
+    let calls = claim_notice(
+        &mut *state.pg.lock().await,
+        tenant_id,
+        numbers,
+        users,
+        matches,
+    )
+    .await?;
     if calls.is_empty() {
         return Ok(());
     }
@@ -1077,19 +1158,27 @@ pub fn notice_text(mut calls: Vec<Unnamed>) -> String {
             text.push(' ');
             text.push_str(part);
         }
-        text.push_str(if c.in_lineworks {
-            " (LINE WORKS にあり・社員と未結び付け)\n"
-        } else {
-            " (LINE WORKS に無い番号)\n"
+        text.push_str(match c.lineworks_match.as_deref() {
+            Some("one") => " (LINE WORKS にあり・社員と未結び付け)\n",
+            Some("many") => " (LINE WORKS で 2 人以上が同じ番号)\n",
+            _ => " (LINE WORKS に無い番号)\n",
         });
     }
     if calls.len() > MAX_NOTICE_LINES {
         text.push_str(&format!("ほか {} 件\n", calls.len() - MAX_NOTICE_LINES));
     }
-    if calls.iter().any(|c| c.in_lineworks) {
+    let any = |found: &str| {
+        calls
+            .iter()
+            .any(|c| c.lineworks_match.as_deref().unwrap_or("none") == found)
+    };
+    if any("one") {
         text.push_str("\n管理画面の「血圧の通知」で社員と結び付けると、名前が付きます");
     }
-    if calls.iter().any(|c| !c.in_lineworks) {
+    if any("many") {
+        text.push_str("\nLINE WORKS の番号を 1 人だけに直すと、社員と結び付けられます");
+    }
+    if any("none") {
         text.push_str("\n着信履歴の「電話帳に登録」で名前を付けると、次から知らせません");
     }
     text
@@ -1112,12 +1201,10 @@ async fn ask_owners(
     state: &AppState,
     tenant_id: Uuid,
     numbers: Vec<String>,
-) -> Result<Pairs, &'static str> {
+) -> Result<Owners, &'static str> {
     let body = json!({ "numbers": numbers });
     match ask(state, tenant_id, BY_PHONE_PATH, body).await? {
-        (200, body) => serde_json::from_slice::<Owners>(&body)
-            .map(|o| o.users.into_iter().map(|o| (o.number, o.user_id)).unzip())
-            .map_err(|_| "body"),
+        (200, body) => serde_json::from_slice(&body).map_err(|_| "body"),
         _ => Err("status"),
     }
 }
