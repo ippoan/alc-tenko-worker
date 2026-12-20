@@ -104,7 +104,10 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
 - **携帯への電話の着信履歴** (`phone_calls.rs`、`/api/tenko/phone-calls`・`/api/tenko/phone-call-phones`、alc-migrations 275): どの口も**運行管理者席の鍵と admin だけ**。
   自動の行 (`PUT`) は id を画面が決め、空いている欄だけを埋める (一度入った値と、人が書いた名前・メモは変えない)。`PATCH` は自動の行では名前とメモだけ。
   **番号は個人情報なので、消すときは値ごと消す** (`DELETE`。どの携帯にいつ、だけを印付きで残す)。携帯の履歴の読み直し (`history`) や送り直しで戻さない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・phone_calls_db 6・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
+  **かけてきた社員** (`employee_id`、alc-migrations 276) は、番号が新しく入った書き込みの後に `link` が引く: Service Binding `ALC_LINEWORKS` の
+  by-phone (番号 → LINE WORKS の userId) → `bp_notify_settings` → 社員。社員の番号をこの DB に写さない。引けなくても記録は失敗にしない。
+  社員を消さない版 (v0.1.42 以前) へ戻すと、紐づいた着信の削除が 276 の CHECK で 500 になる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・offices_db 7・overdue_db 5・phone_calls_db 8・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。

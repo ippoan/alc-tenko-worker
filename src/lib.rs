@@ -12,6 +12,7 @@
 #![cfg(target_arch = "wasm32")]
 
 mod db;
+mod lineworks;
 mod mail;
 mod r2;
 mod tcp;
@@ -41,6 +42,9 @@ const NOTIFY_EMAIL_FROM_VAR: &str = "NOTIFY_EMAIL_FROM";
 /// 点呼の届出の申請データの R2 の binding (wrangler.toml の `[[r2_buckets]]`。トップと staging で別の bucket)。
 /// 無ければ (ローカルなど) その 3 口だけ 503 (ほかは動く)
 const TENKO_FILINGS_R2_BINDING: &str = "TENKO_FILINGS_R2";
+
+/// 携帯への着信の番号から社員を引く Service Binding (wrangler.toml の `[[services]]`。トップと staging で別の Worker)
+const ALC_LINEWORKS_BINDING: &str = "ALC_LINEWORKS";
 
 /// 送り手を作る。binding が無い・差出人が未設定なら `None`
 fn anomaly_mailer(env: &Env) -> Option<SharedMailer> {
@@ -94,6 +98,9 @@ async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> Result<Response<Body
             .bucket(TENKO_FILINGS_R2_BINDING)
             .ok()
             .map(|b| Arc::new(r2::R2Store::new(b)) as tenko::filing_archives::SharedStore),
+        phone_owners: env.service(ALC_LINEWORKS_BINDING).ok().map(|f| {
+            Arc::new(lineworks::LineworksBinding::new(f)) as tenko::phone_calls::SharedPhoneOwners
+        }),
     };
     let mut resp = match router().with_state(state).call(req).await {
         Ok(r) => r,

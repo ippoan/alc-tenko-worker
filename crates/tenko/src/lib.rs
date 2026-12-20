@@ -85,6 +85,8 @@ pub struct AppState {
     pub outbox: deliver::Outbox,
     /// 点呼の届出の申請データの置き場 (R2 の binding `TENKO_FILINGS_R2`。無ければ [`filing_archives`] の 3 口だけ 503)
     pub files: Option<filing_archives::SharedStore>,
+    /// 着信の番号の持ち主を引く口 (Service Binding `ALC_LINEWORKS`。無ければ着信に社員が付かないだけ)
+    pub phone_owners: Option<phone_calls::SharedPhoneOwners>,
 }
 
 impl AppState {
