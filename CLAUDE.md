@@ -113,6 +113,9 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   notify のグループ「着信の名前なし」の人へ LINE WORKS で知らせる (同じ `ALC_LINEWORKS` の messages)。**着信 1 件につき 1 回。同じ番号でも着信のたび** (先に印 → 送信 → 全員に
   失敗したら印を外す)。足してから 7 日以内だけ。1 通に 20 件まで (超えた分は「ほか N 件」。印は付く)。グループ・宛先が無ければ印も付けない。人が名前を書いた番号・電話帳に在る番号・番号の無い着信・dev の行は知らせない。宛先の id は repo に書かない。
   社員を消さない版 (v0.1.42 以前) へ戻すと、紐づいた着信の削除が 276 の CHECK で 500 になる。
+  **着信から LINE WORKS の人と社員を結び付ける** (`phone_call_link.rs`、`/{id}/lineworks-owner`・`/{id}/link`): `bp_notify_settings.lineworks_user_id` は血圧の結果の宛先と
+  auth-worker の権限の判定に使われるので、**条件を緩めない**: 席の鍵は、席に今の運行管理者が居て (`seat_managers` の `LATEST`・`IS_MANAGER`)、社員の role が空か driver だけのとき。admin のログインは役割を問わない。
+  dev端末は断る。持ち主はサーバーが引き直す (画面から userId を受けない・返さない)。確かめる・書く・`bp_notify_link_changes` (alc-migrations 282) への記録は 1 つの transaction で、社員の行を lock してから。
   **電話帳** (`phone_book.rs`、`/api/tenko/phone-calls/phone-book`、alc-migrations 278): 番号の揃え方は SQL の式 1 つ (`dial!`) だけ (Rust に写さない)。
   着信には写さず、一覧で結び付ける (`book_name`)。dev の軸は持たない。点呼の印 `tenko_kinds` (pre・mid・post) は PATCH だけが書き、送らなければ今のまま。
   **営業所の略称** (`office_short_names.rs`、`/api/tenko/office-short-names`、alc-migrations 279): 一番星の部門C (社員の `department_code`) に付ける。
@@ -124,7 +127,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   人が付けた始業・中間・終業だけを残す (自動では付けない)。**旧検知機のアルコールの値を受けない・残さない** (本文の知らない欄は 400、`ref` は社員番号と時刻だけ)。着信の表には混ぜない。
   dev の軸の RLS は持たず、`dev` の列で分ける (dev端末は本番の印を変えられない)。車両は `dtakologs` からその日の一番近い 1 行を SQL の中で選び、残さない。乗務員の当て方
   (`driver_matches!`)・日数・時刻の形は `phone_calls.rs` と共用。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・measurement_marks_db 5・office_short_names_db 3・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 17・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 3・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・measurement_marks_db 5・office_short_names_db 3・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 25・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。

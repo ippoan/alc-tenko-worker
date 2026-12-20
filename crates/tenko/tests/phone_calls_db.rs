@@ -870,7 +870,7 @@ async fn post_call(app: &App, t: Uuid, body: Value) -> String {
 
 const IN: &str = "(LINE WORKS にあり・社員と未結び付け)";
 const OUT: &str = "(LINE WORKS に無い番号)";
-const TO_LINK: &str = "\n管理画面の「血圧の通知」で社員と結び付けると、名前が付きます";
+const TO_LINK: &str = "\n着信履歴の「社員と結び付ける」で社員を選ぶと、名前が付きます";
 const TO_BOOK: &str = "\n着信履歴の「電話帳に登録」で名前を付けると、次から知らせません";
 
 fn notice(lines: &str, guide: &str) -> String {
@@ -1317,4 +1317,407 @@ async fn shared_numbers_are_noticed_as_such_even_if_the_match_is_not_saved() {
     let logs = app.logs();
     assert_eq!(logs.len(), 1);
     assert!(logs[0].starts_with("tenko: phone call lineworks match failed: db ("));
+}
+
+// ---- 着信から、番号の持ち主と社員を結び付ける ----
+
+/// 結び付けに使う席 (運行管理者を登録した端末)
+const DESK: &[(&str, &str)] = &[
+    ("X-Device-Role", "device-tenko-manager"),
+    ("X-Device-Id", "desk-1"),
+];
+
+async fn exec(sql: &str, args: &[&(dyn tokio_postgres::types::ToSql + Sync)]) {
+    admin().await.execute(sql, args).await.unwrap();
+}
+
+async fn employee_as(t: Uuid, name: &str, roles: &[&str]) -> Uuid {
+    let id = employee(t, name).await;
+    exec(
+        "UPDATE alc_api.employees SET role = $2 WHERE id = $1",
+        &[&id, &roles],
+    )
+    .await;
+    id
+}
+
+async fn leave(id: Uuid) {
+    exec(
+        "UPDATE alc_api.employees SET deleted_at = now() WHERE id = $1",
+        &[&id],
+    )
+    .await;
+}
+
+/// 席 desk-1 に運行管理者を登録する
+async fn sit(t: Uuid, manager: Uuid) {
+    exec(
+        "INSERT INTO alc_api.tenko_seat_manager_changes (tenant_id, device_id, employee_id, method) VALUES ($1, 'desk-1', $2, 'code')",
+        &[&t, &manager],
+    )
+    .await;
+}
+
+/// 席に運行管理者の居るテナントと、その運行管理者
+async fn desk() -> (Uuid, Uuid) {
+    let t = tenant().await;
+    let manager = employee_as(t, "架空 管理", &["manager"]).await;
+    sit(t, manager).await;
+    (t, manager)
+}
+
+/// 名前付きの、持ち主が 1 人の応答
+fn named_owner(number: &str, user_id: &str, name: &str) -> Answer {
+    let users = json!([{ "number": number, "user_id": user_id, "name": name }]);
+    let body = json!({ "users": users, "shared": [] });
+    Ok((200, body.to_string().into_bytes()))
+}
+
+async fn call_from(app: &App, t: Uuid, number: Option<&str>) -> String {
+    let body = json!({ "started_at": at(0), "caller_number": number });
+    let id = post_call(app, t, body).await;
+    format!("{CALLS}/{id}")
+}
+
+async fn ask_owner(app: &App, t: Uuid, call: &str) -> Got {
+    let uri = format!("{call}/lineworks-owner");
+    call_with(app, "GET", &uri, Some(t), DESK, None).await
+}
+
+async fn link_to(app: &App, t: Uuid, call: &str, employee: Uuid) -> Got {
+    let uri = format!("{call}/link");
+    let body = json!({ "employee_id": employee });
+    call_with(app, "POST", &uri, Some(t), DESK, Some(body)).await
+}
+
+fn word(got: &Got) -> (u16, String) {
+    let word = got.json()["error"].as_str().unwrap().to_owned();
+    (got.status, word)
+}
+
+fn says(status: u16, word: &str) -> (u16, String) {
+    (status, word.to_owned())
+}
+
+/// 社員の設定 (LINE WORKS の userId・名前・本人へ送るか・メール)
+type Setting = (Option<String>, Option<String>, bool, Option<String>);
+
+async fn setting(id: Uuid) -> Option<Setting> {
+    let sql = "SELECT lineworks_user_id, lineworks_name, notify_self, email FROM alc_api.bp_notify_settings WHERE employee_id = $1";
+    let row = admin().await.query_opt(sql, &[&id]).await.unwrap();
+    row.map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+}
+
+/// 結び付けた記録 (社員・席・席の運行管理者・ログインの利用者)
+type LinkChange = (Uuid, Option<String>, Option<Uuid>, Option<Uuid>);
+
+async fn link_changes(t: Uuid) -> Vec<LinkChange> {
+    let sql = "SELECT employee_id, device_id, seat_manager_id, user_id FROM alc_api.bp_notify_link_changes WHERE tenant_id = $1 ORDER BY created_at";
+    let rows = admin().await.query(sql, &[&t]).await.unwrap();
+    rows.iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_seat_links_the_owner_of_a_call_to_a_driver() {
+    let (app, fake) = app_with_owners(named_owner(A, "u-a", "架空 太郎")).await;
+    let (t, manager) = desk().await;
+    let driver = employee_as(t, "架空 太郎", &["driver"]).await;
+    let call = call_from(&app, t, Some(A)).await;
+
+    let got = ask_owner(&app, t, &call).await;
+    let unlinked = json!({ "name": "架空 太郎", "linked": false });
+    assert_eq!((got.status, got.json()), (200, unlinked));
+
+    let got = link_to(&app, t, &call, driver).await;
+    assert_eq!((got.status, got.body.len()), (204, 0));
+    let linked = |name: &str| (Some("u-a".to_owned()), Some(name.to_owned()), true, None);
+    assert_eq!(setting(driver).await, Some(linked("架空 太郎")));
+    let change = (driver, Some("desk-1".to_owned()), Some(manager), None);
+    assert_eq!(link_changes(t).await, [change]);
+    // その場で着信に名前が付く
+    assert_eq!(calls(&app, t, "").await[0]["employee_id"], json!(driver));
+    let got = ask_owner(&app, t, &call).await;
+    assert_eq!(got.json()["linked"], json!(true));
+
+    // 持ち主が結び付いていれば、同じ社員でも別の社員でも断る。社員が結び付いていても断る
+    let other = employee_as(t, "架空 次郎", &[]).await;
+    for id in [driver, other] {
+        let got = link_to(&app, t, &call, id).await;
+        assert_eq!(word(&got), says(409, "lineworks_user_taken"));
+    }
+    *fake.answer.lock().unwrap() = named_owner(A, "u-b", "架空 花子");
+    let got = link_to(&app, t, &call, driver).await;
+    assert_eq!(word(&got), says(409, "employee_linked"));
+    assert_eq!(setting(driver).await, Some(linked("架空 太郎")));
+    assert_eq!(setting(other).await, None);
+
+    // 在る行は、受け取りの設定とメールを変えない。role の無い社員にも結び付けられる。引き直せなくても 204
+    exec(
+        "INSERT INTO alc_api.bp_notify_settings (tenant_id, employee_id, notify_self, email) VALUES ($1, $2, false, 'x@example.com')",
+        &[&t, &other],
+    )
+    .await;
+    assert_eq!(link_to(&app, t, &call, other).await.status, 204);
+    let kept = (
+        Some("u-b".to_owned()),
+        Some("架空 花子".to_owned()),
+        false,
+        Some("x@example.com".to_owned()),
+    );
+    assert_eq!(setting(other).await, Some(kept));
+    assert_eq!(link_changes(t).await.len(), 2);
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn only_an_admin_login_links_managers() {
+    let (app, _) = app_with_owners(named_owner(A, "u-a", "架空 太郎")).await;
+    let (t, seated) = desk().await;
+    let call = call_from(&app, t, Some(A)).await;
+    for roles in [&["manager"][..], &["driver", "admin"]] {
+        let id = employee_as(t, "架空 上司", roles).await;
+        let got = link_to(&app, t, &call, id).await;
+        assert_eq!(word(&got), says(403, "needs_admin"));
+        assert_eq!(setting(id).await, None);
+    }
+    assert!(link_changes(t).await.is_empty());
+
+    let uri = format!("{call}/link");
+    let body = Some(json!({ "employee_id": seated }));
+    let got = user(&app, t, "viewer", "POST", &uri, body.clone()).await;
+    assert_eq!(word(&got), says(403, "forbidden"));
+    let got = user(&app, t, "admin", "POST", &uri, body).await;
+    assert_eq!(got.status, 204);
+    let changes = link_changes(t).await;
+    let [(employee, None, None, Some(_))] = changes[..] else {
+        panic!("ログインの記録は利用者だけ: {changes:?}");
+    };
+    assert_eq!(employee, seated);
+}
+
+#[tokio::test]
+async fn a_seat_needs_its_current_manager() {
+    let (app, _) = app_with_owners(named_owner(A, "u-a", "架空 太郎")).await;
+    let t = tenant().await;
+    let driver = employee_as(t, "架空 太郎", &["driver"]).await;
+    let call = call_from(&app, t, Some(A)).await;
+    let refused = |why: &'static str| {
+        let (app, call) = (&app, &call);
+        async move {
+            for got in [
+                ask_owner(app, t, call).await,
+                link_to(app, t, call, driver).await,
+            ] {
+                assert_eq!(word(&got), says(403, "no_seat_manager"), "{why}");
+            }
+        }
+    };
+    refused("だれも登録していない").await;
+    let first = employee_as(t, "架空 一", &["manager"]).await;
+    let second = employee_as(t, "架空 二", &["admin"]).await;
+    sit(t, first).await;
+    sit(t, second).await;
+    assert_eq!(ask_owner(&app, t, &call).await.status, 200);
+    leave(second).await;
+    refused("最新の人が退職した").await;
+
+    let third = employee_as(t, "架空 三", &["manager"]).await;
+    sit(t, third).await;
+    exec(
+        "UPDATE alc_api.employees SET role = ARRAY['driver'] WHERE id = $1",
+        &[&third],
+    )
+    .await;
+    refused("運行管理者でなくなった").await;
+
+    // 席の分からない鍵・dev端末・ほかの鍵
+    sit(t, first).await;
+    let dev = [DESK, &[("X-Device-Dev", "1")]].concat();
+    for (headers, want) in [
+        (SEAT, "no_seat_manager"),
+        (&dev, "forbidden"),
+        (&[], "forbidden"),
+    ] {
+        for (method, tail, body) in [
+            ("GET", "lineworks-owner", None),
+            ("POST", "link", Some(json!({ "employee_id": driver }))),
+        ] {
+            let uri = format!("{call}/{tail}");
+            let got = call_with(&app, method, &uri, Some(t), headers, body).await;
+            assert_eq!(word(&got), says(403, want), "{method}");
+        }
+    }
+    assert_eq!(setting(driver).await, None);
+}
+
+/// 番号の持ち主を聞かれている間に、席の運行管理者が退職する
+struct LeavesWhileAsked {
+    owners: Arc<FakeOwners>,
+    manager: Uuid,
+}
+
+impl PhoneOwners for LeavesWhileAsked {
+    fn post(&self, tenant: String, path: &'static str, body: String) -> BoxFuture<'_, Answer> {
+        Box::pin(async move {
+            leave(self.manager).await;
+            self.owners.post(tenant, path, body).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_manager_who_leaves_while_asking_cannot_link() {
+    let (app, owners) = app_with_owners(named_owner(A, "u-a", "架空 太郎")).await;
+    let (t, manager) = desk().await;
+    let driver = employee_as(t, "架空 太郎", &["driver"]).await;
+    let call = call_from(&app, t, Some(A)).await;
+    let asked = owners.asked.lock().unwrap().len();
+
+    let leaves = Arc::new(LeavesWhileAsked {
+        owners: owners.clone(),
+        manager,
+    });
+    let app = build_with(rt_client().await, None, Some(leaves));
+    let got = link_to(&app, t, &call, driver).await;
+    assert_eq!(word(&got), says(403, "no_seat_manager"));
+    // 持ち主を聞く所までは進んだ (書く直前の確かめで断った)
+    assert_eq!(owners.asked.lock().unwrap().len(), asked + 1);
+    assert_eq!(setting(driver).await, None);
+    assert!(link_changes(t).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_link_needs_one_owner_and_a_live_employee() {
+    let (app, fake) = app_with_owners(named_owner(A, "u-a", "架空 太郎")).await;
+    let (t, _) = desk().await;
+    let driver = employee_as(t, "架空 太郎", &["driver"]).await;
+    let call = call_from(&app, t, Some(A)).await;
+
+    // 社員: 居ない・退職・別のテナント
+    let gone = employee_as(t, "架空 退職", &["driver"]).await;
+    leave(gone).await;
+    let elsewhere = employee_as(tenant().await, "架空 別", &["driver"]).await;
+    for id in [Uuid::new_v4(), gone, elsewhere] {
+        let got = link_to(&app, t, &call, id).await;
+        assert_eq!(word(&got), says(404, "employee_not_found"));
+    }
+    let uri = format!("{call}/link");
+    let got = call_with(&app, "POST", &uri, Some(t), DESK, Some(json!({}))).await;
+    assert_eq!(word(&got), says(400, "invalid_body"));
+
+    // 着信: 番号が無い・在りもしない・id でない・消した
+    let silent = call_from(&app, t, None).await;
+    let erased = call_from(&app, t, Some(A)).await;
+    assert_eq!(send(&app, t, "DELETE", &erased, None).await.status, 204);
+    let missing = format!("{CALLS}/{}", Uuid::new_v4());
+    for bad in [silent, erased, missing, format!("{CALLS}/x")] {
+        for got in [
+            ask_owner(&app, t, &bad).await,
+            link_to(&app, t, &bad, driver).await,
+        ] {
+            assert_eq!(word(&got), says(404, "not_found"));
+        }
+    }
+
+    // 持ち主: 2 人以上・居ない・聞けない
+    for (answer, want) in [
+        (owners_and_shared(&[], &[A]), says(404, "not_found")),
+        (owners_and_shared(&[], &[]), says(404, "not_found")),
+        (Ok((502, Vec::new())), says(502, "lineworks_unavailable")),
+    ] {
+        *fake.answer.lock().unwrap() = answer;
+        assert_eq!(word(&ask_owner(&app, t, &call).await), want);
+        assert_eq!(word(&link_to(&app, t, &call, driver).await), want);
+    }
+    let failed = "tenko: phone call owner failed: lineworks (status)";
+    assert_eq!(app.logs(), [failed, failed]);
+    assert_eq!(setting(driver).await, None);
+
+    // 名前の無い古い応答でも結び付けられる
+    *fake.answer.lock().unwrap() = owners(&[(A, "u-a")]);
+    let got = ask_owner(&app, t, &call).await;
+    assert_eq!(got.json(), json!({ "name": null, "linked": false }));
+    assert_eq!(link_to(&app, t, &call, driver).await.status, 204);
+}
+
+#[tokio::test]
+async fn an_owner_held_by_a_deleted_employee_is_freed() {
+    let (app, _) = app_with_owners(named_owner(A, "u-a", "架空 太郎")).await;
+    let (t, _) = desk().await;
+    let gone = linked_employee(t, "架空 退職", "u-a").await;
+    leave(gone).await;
+    let call = call_from(&app, t, Some(A)).await;
+    let got = ask_owner(&app, t, &call).await;
+    assert_eq!(got.json()["linked"], json!(false));
+
+    // 断ったときは、退職した人の行も変えない
+    let busy = linked_employee(t, "架空 済み", "u-z").await;
+    let got = link_to(&app, t, &call, busy).await;
+    assert_eq!(word(&got), says(409, "employee_linked"));
+    assert_eq!(setting(gone).await.unwrap().0.as_deref(), Some("u-a"));
+
+    let driver = employee_as(t, "架空 太郎", &["driver"]).await;
+    assert_eq!(link_to(&app, t, &call, driver).await.status, 204);
+    assert_eq!(setting(gone).await.unwrap().0, None);
+    assert_eq!(setting(driver).await.unwrap().0.as_deref(), Some("u-a"));
+}
+
+#[tokio::test]
+async fn losing_the_race_for_an_owner_writes_nothing() {
+    let (app, _) = app_with_owners(named_owner(A, "u-a", "架空 太郎")).await;
+    let (t, _) = desk().await;
+    let winner = employee_as(t, "架空 先", &["driver"]).await;
+    let loser = employee_as(t, "架空 後", &["driver"]).await;
+    let call = call_from(&app, t, Some(A)).await;
+    // まだ commit していない結び付き (確かめるときには見えない)
+    let other = admin().await;
+    other.batch_execute("BEGIN").await.unwrap();
+    let sql = "INSERT INTO alc_api.bp_notify_settings (tenant_id, employee_id, lineworks_user_id) VALUES ($1, $2, 'u-a')";
+    other.execute(sql, &[&t, &winner]).await.unwrap();
+    let commit = async {
+        let su = admin().await;
+        let waiting = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%SET lineworks_user_id = $3%' AND query NOT LIKE '%pg_stat_activity%')";
+        for _ in 0..500 {
+            if su.query_one(waiting, &[]).await.unwrap().get(0) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        other.batch_execute("COMMIT").await.unwrap();
+    };
+    let (got, ()) = tokio::join!(link_to(&app, t, &call, loser), commit);
+    assert_eq!(word(&got), says(409, "lineworks_user_taken"));
+    assert_eq!(setting(loser).await, None);
+    assert!(link_changes(t).await.is_empty());
+}
+
+#[tokio::test]
+async fn link_db_failures_are_500_with_fixed_words() {
+    let (t, _) = desk().await;
+    let driver = employee_as(t, "架空 太郎", &["driver"]).await;
+    let (app, fake) = app_with_owners(named_owner(A, "u-a", "架空 太郎")).await;
+    let call = call_from(&app, t, Some(A)).await;
+    let fake: Arc<dyn PhoneOwners> = fake;
+
+    // 着信は読めるが、設定は読めず、社員の行は lock できない
+    let app = build_with(client_as(READ_ONLY_ROLE).await, None, Some(fake.clone()));
+    let failed = says(500, "internal_error");
+    assert_eq!(word(&ask_owner(&app, t, &call).await), failed);
+    assert_eq!(word(&link_to(&app, t, &call, driver).await), failed);
+    let broken = build_with(broken_client().await, None, Some(fake));
+    assert_eq!(word(&ask_owner(&broken, t, &call).await), failed);
+    for (app, stages) in [
+        (&app, &["phone call owner", "phone call link employee"][..]),
+        (&broken, &["phone call owner"]),
+    ] {
+        let logs = app.logs();
+        assert_eq!(logs.len(), stages.len());
+        for (log, stage) in logs.iter().zip(stages) {
+            let head = format!("tenko: {stage} failed: db (");
+            assert!(log.starts_with(&head), "{log}");
+        }
+        assert_logs_clean(app, &[A.to_owned(), "架空".to_owned(), "u-a".to_owned()]);
+    }
 }
