@@ -75,8 +75,9 @@ fn entry(date: &str, shift: Uuid, employee: Uuid, name: &str, short: Option<&str
 async fn shifts_are_created_updated_and_deleted() {
     let app = app().await;
     let (t, other) = (tenant().await, tenant().await);
-    let east = office(t, "架空 東", None).await;
-    let west = office(t, "架空 西", None).await;
+    // 名称の順を DB の照合順序に頼らないよう、違いを数字に置く (西 → 東)
+    let east = office(t, "架空 2 東", None).await;
+    let west = office(t, "架空 1 西", None).await;
     admin()
         .await
         .execute(
@@ -156,8 +157,8 @@ async fn shifts_are_created_updated_and_deleted() {
     assert_eq!(
         got["offices"],
         json!([
-            { "id": west, "name": "架空 西", "company_name": "架空 グループ" },
-            { "id": east, "name": "架空 東", "company_name": null },
+            { "id": west, "name": "架空 1 西", "company_name": "架空 グループ" },
+            { "id": east, "name": "架空 2 東", "company_name": null },
         ])
     );
     let mut expect: Vec<(Uuid, Uuid)> =
