@@ -1,5 +1,5 @@
 //! 営業所の略称 (alc-migrations 279 の `office_short_names`)。着信履歴 ([`crate::phone_calls`] の `employee_office`) に出す。
-//! **どの口も運行管理者席の鍵と admin だけ** (ほかは 403)。
+//! **どの口も運行管理者席の鍵・admin・ログインした運行管理者だけ** (ほかは 403。[`crate::phone_calls::guard`])。
 //!
 //! - `GET /tenko/office-short-names` — 在籍の社員の部門を、コードの順に。`{"offices": [{"source", "code", "name", "short_name"}]}`。
 //!   同じコードに名前が 2 つ在れば、新しく更新された社員のもの (`name` は、どの社員にも名前が無ければ null)
@@ -128,7 +128,7 @@ async fn list_handler(
     Extension(dev): Extension<DeviceDevSlot>,
     user: User,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let got = list(&mut *state.pg.lock().await, tenant_id).await;
     Ok(match got {
         Ok(offices) => Json(json!({ "offices": offices })).into_response(),
@@ -143,7 +143,7 @@ async fn save_handler(
     user: User,
     input: Result<Json<OfficeInput>, JsonRejection>,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let Json(input) = input.map_err(|_| bad("invalid_body"))?;
     if input.source != SOURCE {
         return Err(bad("invalid_source"));

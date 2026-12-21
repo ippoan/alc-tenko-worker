@@ -1,7 +1,7 @@
 //! 携帯への電話の着信履歴 (alc-migrations 275 の `phone_calls`・`phone_call_phones`)。rust-alc-api には無い口。
 //!
 //! 点呼受付の PC に ESP32 (ippoan/hfp-webrtc-bridge) でつないだ携帯への着信を、画面 (alc-app) が自動で残す。
-//! ESP32 をつないでいない電話の分は、画面から手で足す。**どの口も運行管理者席の鍵と admin だけ** (ほかは 403)。
+//! ESP32 をつないでいない電話の分は、画面から手で足す。**どの口も運行管理者席の鍵・admin・ログインした運行管理者だけ** (ほかは 403。[`guard`])。
 //!
 //! - `GET /tenko/phone-calls?from=&to=&limit=` — 鳴り始めの新しい順。`{"calls": [{"id", "source", "phone_mac",
 //!   "caller_number", "caller_name", "memo", "started_at", "answered_at", "ended_at", "dev",
@@ -504,6 +504,11 @@ pub mod sql {
         driver_matches!(),
         " ORDER BY w.n, l.data_date_time, l.vehicle_cd"
     );
+    /// ログインした人 ($2) に LINE WORKS で結び付いた社員の役割に manager / admin が在るか (削除した社員は数えない)
+    pub const LINKED_MANAGER: &str = "SELECT EXISTS (SELECT 1 FROM alc_api.users u \
+         JOIN alc_api.bp_notify_settings s ON s.tenant_id = u.tenant_id AND s.lineworks_user_id = u.lineworks_id \
+         JOIN alc_api.employees e ON e.tenant_id = s.tenant_id AND e.id = s.employee_id AND e.deleted_at IS NULL \
+         WHERE u.tenant_id = $1 AND u.id = $2 AND e.role && ARRAY['manager', 'admin']::text[])";
     pub const PHONES: &str = "SELECT phone_mac, name FROM alc_api.phone_call_phones \
          WHERE tenant_id = $1 ORDER BY name, phone_mac";
     /// 自動の行: 無ければ足し、在れば空いている欄だけを埋める。時刻の前後が合わない値は入れない。
@@ -1356,12 +1361,46 @@ pub(crate) fn bad(word: &'static str) -> Reject {
     Reject(StatusCode::BAD_REQUEST, word)
 }
 
-/// 運行管理者席の鍵か admin でなければ 403
-pub(crate) fn guard(dev: &DeviceDevSlot, user: &Option<Extension<AuthUser>>) -> Result<(), Reject> {
+/// 運行管理者席の鍵・admin のほか、ログインした運行管理者だけを通す。ほかは 403、DB に届かなければ 500。
+/// ログインした運行管理者 = ログインの役割が manager か、LINE WORKS で結び付いた社員 (`users.lineworks_id` →
+/// `bp_notify_settings` → `employees`) の役割に manager / admin を含む人 (点呼簿 ippoan の rust-tenko-book-worker と同じ判定)。
+/// 席の鍵の無い PC で自分のログイン (役割は viewer) で開いた運行管理者も着信を見られるように (ippoan/alc-app の 2026-12-21 の不具合報告)
+pub(crate) async fn guard(
+    state: &AppState,
+    tenant_id: Uuid,
+    dev: &DeviceDevSlot,
+    user: &Option<Extension<AuthUser>>,
+) -> Result<(), Reject> {
     if dev.is_tenko_manager() || is_admin(user) {
-        Ok(())
-    } else {
-        Err(Reject(StatusCode::FORBIDDEN, "forbidden"))
+        return Ok(());
+    }
+    let Some(Extension(u)) = user else {
+        return Err(Reject(StatusCode::FORBIDDEN, "forbidden"));
+    };
+    if u.role == "manager" {
+        return Ok(());
+    }
+    let user_id = u.user_id;
+    let linked = state
+        .pg
+        .lock()
+        .await
+        .tenant_tx(tenant_id, move |tx| {
+            Box::pin(async move {
+                let row = tx
+                    .query_typed_one(
+                        sql::LINKED_MANAGER,
+                        &[(&tenant_id, Type::UUID), (&user_id, Type::UUID)],
+                    )
+                    .await?;
+                Ok(row.get::<_, bool>(0))
+            })
+        })
+        .await;
+    match linked {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Reject(StatusCode::FORBIDDEN, "forbidden")),
+        Err(e) => Err(Reject(state.db_fail("manager check", &e), "internal_error")),
     }
 }
 
@@ -1412,7 +1451,7 @@ async fn list_handler(
     user: User,
     filter: Result<Query<CallFilter>, QueryRejection>,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let Query(filter) = filter.map_err(|_| bad("invalid_query"))?;
     let limit = filter.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
@@ -1442,7 +1481,7 @@ async fn positions_handler(
     user: User,
     id: IdPath,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let id = path_id(id)?;
     let got = positions(&mut *state.pg.lock().await, tenant_id, id, now(&state)).await;
     Ok(match got {
@@ -1459,7 +1498,7 @@ async fn create_handler(
     user: User,
     input: CallBody,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let input = body(input)?;
     let has_number = input.caller_number.is_some();
     let got = insert_manual(&mut *state.pg.lock().await, tenant_id, input, dev.get()).await;
@@ -1482,7 +1521,7 @@ async fn auto_handler(
     id: IdPath,
     input: CallBody,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let (id, input) = (path_id(id)?, body(input)?);
     if input.phone_mac.is_none() {
         return Err(bad("invalid_phone"));
@@ -1499,7 +1538,7 @@ async fn edit_handler(
     id: IdPath,
     input: CallBody,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let (id, input) = (path_id(id)?, body(input)?);
     let got = edit(&mut *state.pg.lock().await, tenant_id, id, input).await;
     Ok(written_call(&state, tenant_id, "phone call edit", got).await)
@@ -1512,7 +1551,7 @@ async fn delete_handler(
     user: User,
     id: IdPath,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let id = path_id(id)?;
     let mut pg = state.pg.lock().await;
     let got = delete(&mut pg, tenant_id, id).await;
@@ -1526,7 +1565,7 @@ async fn history_handler(
     user: User,
     input: Result<Json<HistoryInput>, JsonRejection>,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let Json(input) = input.map_err(|_| bad("invalid_body"))?;
     if input.relink {
         return match logged_link(&state, tenant_id, true).await {
@@ -1565,7 +1604,7 @@ async fn phone_handler(
     Path(mac): Path<String>,
     input: Result<Json<PhoneInput>, JsonRejection>,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     if !valid_mac(&mac) {
         return Err(bad("invalid_phone"));
     }

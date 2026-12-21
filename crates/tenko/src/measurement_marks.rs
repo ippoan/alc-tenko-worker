@@ -2,7 +2,7 @@
 //! `tenko_measurement_marks`)。rust-alc-api には無い口。
 //!
 //! 画面 (alc-app) が、旧検知機 (`legacy`) と新しい検知器 (`session` = 点呼の記録) の測定を、電話の着信履歴と点呼簿に行として出す。
-//! 測定そのものは画面が持ち、ここに残すのは印だけ。**どの口も運行管理者席の鍵と admin だけ** (ほかは 403)。
+//! 測定そのものは画面が持ち、ここに残すのは印だけ。**どの口も運行管理者席の鍵・admin・ログインした運行管理者だけ** (ほかは 403。[`crate::phone_calls::guard`])。
 //!
 //! - `POST /tenko/measurement-marks/lookup` — 本文 `{"from", "to", "rows": [{"employee_code", "measured_at"}]}` (期間は 8 日まで、
 //!   rows は 500 件まで)。`{"marks": [{"source", "ref", "employee_code", "employee_name", "measured_at", "tenko_kinds", "sheet_date", "vehicle"}],
@@ -323,7 +323,7 @@ async fn lookup_handler(
     user: User,
     input: Result<Json<LookupInput>, JsonRejection>,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let Json(LookupInput { from, to, rows }) = input.map_err(|_| bad("invalid_body"))?;
     if to < from || to - from > Duration::days(MAX_DAYS) {
         return Err(bad("invalid_time"));
@@ -363,7 +363,7 @@ async fn save_handler(
     user: User,
     input: Result<Json<MarkInput>, JsonRejection>,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let Json(input) = input.map_err(|_| bad("invalid_body"))?;
     let input = check(input).map_err(bad)?;
     let got = save(&mut *state.pg.lock().await, tenant_id, input, dev.get()).await;
