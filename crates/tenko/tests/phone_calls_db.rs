@@ -647,6 +647,87 @@ async fn rejects_bad_input_and_other_roles() {
     assert_eq!(send(&app, t, "POST", CALLS, Some(body)).await.status, 201);
 }
 
+/// ログインした人 (users の行。LINE WORKS の userId `lineworks_id`) で着信の一覧を引く
+async fn list_as(app: &App, t: Uuid, id: Uuid, role: &str) -> Got {
+    let id = id.to_string();
+    let h = [
+        ("X-User-ID", id.as_str()),
+        ("X-User-Email", "login-test@example.com"),
+        ("X-User-Role", role),
+    ];
+    call_with(app, "GET", CALLS, Some(t), &h, None).await
+}
+
+async fn login_user(t: Uuid, lineworks_id: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    exec(
+        "INSERT INTO alc_api.users (id, tenant_id, email, name, role, lineworks_id) VALUES ($1, $2, 'login-test@example.com', '架空 運行', 'viewer', $3)",
+        &[&id, &t, &lineworks_id],
+    )
+    .await;
+    id
+}
+
+/// LINE WORKS で結び付いた社員 (役割 `roles`) を持つ、ログインした人
+async fn linked_login(t: Uuid, roles: &[&str]) -> (Uuid, Uuid) {
+    let lineworks_id = format!("lw-{}", Uuid::new_v4());
+    let user = login_user(t, &lineworks_id).await;
+    let employee = linked_employee(t, "架空 運行", &lineworks_id).await;
+    exec(
+        "UPDATE alc_api.employees SET role = $2 WHERE id = $1",
+        &[&employee, &roles],
+    )
+    .await;
+    (user, employee)
+}
+
+#[tokio::test]
+async fn logged_in_managers_can_use_the_calls_without_a_seat() {
+    let app = app().await;
+    let t = tenant().await;
+    // ログインの役割が manager なら、結び付きを見ずに通す
+    assert_eq!(
+        list_as(&app, t, Uuid::new_v4(), "manager").await.status,
+        200
+    );
+    // viewer でも、LINE WORKS で結び付いた社員の役割に manager / admin が在れば通す
+    let (manager, _) = linked_login(t, &["driver", "manager"]).await;
+    let (admin_employee, _) = linked_login(t, &["admin"]).await;
+    let (driver, _) = linked_login(t, &["driver"]).await;
+    let (left, left_employee) = linked_login(t, &["manager"]).await;
+    leave(left_employee).await;
+    let other = tenant().await;
+    for (id, tenant, want) in [
+        (manager, t, 200),
+        (admin_employee, t, 200),
+        (driver, t, 403),
+        // 削除した社員・別のテナント・users に行の無い人は通さない
+        (left, t, 403),
+        (manager, other, 403),
+        (Uuid::new_v4(), t, 403),
+    ] {
+        let got = list_as(&app, tenant, id, "viewer").await;
+        assert_eq!(got.status, want, "{id}");
+        if want == 403 {
+            assert_eq!(got.json(), json!({ "error": "forbidden" }));
+        }
+    }
+    assert!(app.logs().is_empty());
+
+    // 結び付きを引けなければ 500 (固定の語)
+    let broken = build(broken_client().await);
+    let got = list_as(&broken, t, driver, "viewer").await;
+    assert_eq!(
+        (got.status, got.json()),
+        (500, json!({ "error": "internal_error" }))
+    );
+    let log = broken.logs().pop().unwrap();
+    assert!(
+        log.starts_with("tenko: manager check failed: db ("),
+        "{log}"
+    );
+}
+
 #[tokio::test]
 async fn db_failures_are_500_with_fixed_words() {
     let t = tenant().await;

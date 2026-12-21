@@ -381,10 +381,9 @@ async fn bad_input_and_other_roles_are_rejected() {
         ("POST", LOOKUP, ask(json!([]))),
         ("PUT", MARKS, good.clone()),
     ] {
-        for role in ["viewer", "manager"] {
-            let got = call_role(&app, role, method, uri, t, Some(body.clone())).await;
-            assert_eq!(got.status, 403, "{uri} {role}");
-        }
+        // 結び付いた社員の無い viewer は通さない (ログインの役割が manager なら通す。phone_calls_db.rs で見る)
+        let got = call_role(&app, "viewer", method, uri, t, Some(body.clone())).await;
+        assert_eq!(got.status, 403, "{uri} viewer");
         for headers in [&[][..], &[("X-Device-Role", "device-kiosk")]] {
             let got = call_with(&app, method, uri, Some(t), headers, Some(body.clone())).await;
             assert_eq!(got.status, 403, "{uri}");

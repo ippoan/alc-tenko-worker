@@ -1,5 +1,5 @@
 //! 電話帳: 電話番号に付けた名前 (alc-migrations 278 の `phone_book`)。社員でも LINE WORKS のメンバーでもない相手の名前を、
-//! 着信履歴 ([`crate::phone_calls`] の `book_name`) に出す。**どの口も運行管理者席の鍵と admin だけ** (ほかは 403)。
+//! 着信履歴 ([`crate::phone_calls`] の `book_name`) に出す。**どの口も運行管理者席の鍵・admin・ログインした運行管理者だけ** (ほかは 403。[`crate::phone_calls::guard`])。
 //!
 //! - `GET /tenko/phone-calls/phone-book` — 名前の順。`{"entries": [{"id", "number", "name", "updated_at"}]}`
 //! - `POST /tenko/phone-calls/phone-book` — 本文 `{"number", "name"}` → 201 `{"id"}`。同じ番号が在れば名前を書き換えて 200 `{"id"}`
@@ -144,7 +144,7 @@ async fn list_handler(
     Extension(dev): Extension<DeviceDevSlot>,
     user: User,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let got = list(&mut *state.pg.lock().await, tenant_id).await;
     Ok(match got {
         Ok(entries) => Json(json!({ "entries": entries })).into_response(),
@@ -159,7 +159,7 @@ async fn save_handler(
     user: User,
     input: Result<Json<EntryInput>, JsonRejection>,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let Json(input) = input.map_err(|_| bad("invalid_body"))?;
     let number = tidy(Some(input.number))
         .filter(|n| valid_number(n) && n.bytes().any(|b| b.is_ascii_digit()))
@@ -188,7 +188,7 @@ async fn delete_handler(
     user: User,
     id: IdPath,
 ) -> Result<Response, Reject> {
-    guard(&dev, &user)?;
+    guard(&state, tenant_id, &dev, &user).await?;
     let id = path_id(id)?;
     let got = remove(&mut *state.pg.lock().await, tenant_id, id).await;
     Ok(written(&state, "phone book delete", got))
