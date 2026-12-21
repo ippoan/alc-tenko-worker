@@ -108,7 +108,7 @@ async fn marks_are_replaced_and_listed_with_names() {
     mark(
         &app,
         t,
-        legacy("1234", "10/28 06:00:00", &["post", "pre", "pre"]),
+        legacy("1234", "10/28 06:00:00", &["skip", "post", "pre", "pre"]),
     )
     .await;
     mark(&app, t, legacy("9999", "10/28 05:00:00", &["pre"])).await;
@@ -174,7 +174,12 @@ async fn marks_are_replaced_and_listed_with_names() {
     };
     assert_eq!(
         marks(&app, t, SEAT).await,
-        json!([unknown, old(&["pre", "post"]), sessions[0], sessions[1]])
+        json!([
+            unknown,
+            old(&["pre", "post", "skip"]),
+            sessions[0],
+            sessions[1]
+        ])
     );
 
     // 置き換え・空で行ごと消える・無い印を消すのも成功
