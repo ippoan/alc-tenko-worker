@@ -134,7 +134,7 @@ async fn marks_are_replaced_and_listed_with_names() {
                at: &str,
                kinds: &[&str]| {
         json!({ "source": source, "ref": key, "employee_code": code, "employee_name": name,
-                "measured_at": at, "tenko_kinds": kinds, "vehicle": null })
+                "measured_at": at, "tenko_kinds": kinds, "sheet_date": null, "vehicle": null })
     };
     let unknown = row(
         "legacy",
@@ -207,6 +207,40 @@ async fn marks_are_replaced_and_listed_with_names() {
         let got = call_with(&app, "POST", LOOKUP, Some(t), SEAT, Some(between(from, to))).await;
         assert_eq!(got.json()["marks"].as_array().unwrap().len(), n, "{from}");
     }
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn sheet_dates_are_set_kept_and_cleared() {
+    let app = app().await;
+    let t = tenant().await;
+    let with = |at: &str, kinds: &[&str], sheet: Option<&str>| {
+        let mut body = legacy("1234", at, kinds);
+        if let Some(sheet) = sheet {
+            body["sheet_date"] = json!(sheet);
+        }
+        body
+    };
+    // 載せる日付を付ける → 送らなければ今のまま (印を替えても) → "" で外す (測った日に戻す)
+    for (kinds, sheet, want) in [
+        (&["post"][..], Some("2026-10-27"), json!("2026-10-27")),
+        (&["mid", "post"][..], None, json!("2026-10-27")),
+        (&["post"][..], Some(""), json!(null)),
+    ] {
+        mark(&app, t, with("10/28 06:00:00", kinds, sheet)).await;
+        assert_eq!(marks(&app, t, SEAT).await[0]["sheet_date"], want);
+    }
+    // 新しい印にも最初から付けられる
+    mark(
+        &app,
+        t,
+        with("10/28 07:00:00", &["pre"], Some("2026-10-29")),
+    )
+    .await;
+    assert_eq!(
+        marks(&app, t, SEAT).await[1]["sheet_date"],
+        json!("2026-10-29")
+    );
     assert!(app.logs().is_empty());
 }
 
@@ -383,6 +417,11 @@ async fn bad_input_and_other_roles_are_rejected() {
             with("tenko_kinds", json!(["pre", "other"])),
             "invalid_tenko_kinds",
         ),
+        (
+            with("sheet_date", json!("2026-02-30")),
+            "invalid_sheet_date",
+        ),
+        (with("sheet_date", json!("2026-2-3")), "invalid_sheet_date"),
         (
             of_session(&id, Some("a\u{0}b"), "2026-10-28T06:00:00Z", &["pre"]),
             "invalid_text",
