@@ -15,7 +15,7 @@
 //! - `POST /tenko/phone-calls` — 手入力 (201)。本文 `{"started_at", "phone_mac"?, "caller_number"?, "caller_name"?, "memo"?,
 //!   "answered_at"?, "ended_at"?}`
 //! - `PATCH /tenko/phone-calls/{id}` — 書き直し。本文は POST と同じ形で全部の欄。**自動の行は名前とメモだけ**を書き換える
-//!   `"tenko_kinds"?` (何の点呼の電話か。`pre` = 始業・`mid` = 中間・`post` = 終業 の配列) は自動の行にも書け、送らなければ今のまま。
+//!   `"tenko_kinds"?` (何の点呼の電話か。`pre` = 始業・`mid` = 中間・`post` = 終業・`skip` = 点呼簿に登録しない の配列) は自動の行にも書け、送らなければ今のまま。
 //!   `"sheet_date"?` (点呼簿に載せる日付 `YYYY-MM-DD`。alc-migrations 284) も自動の行に書け、`""` で外す (着信の日に戻す)。送らなければ今のまま
 //! - `GET /tenko/phone-calls/{id}/positions` — かけてきた社員の、鳴り始めの前後 60 分の車両の位置 (時刻の順)。`{"points": [{"at",
 //!   "latitude", "longitude", "address", "speed", "state", "vehicle_name"}]}`。着信が無い・消した = 404
@@ -167,8 +167,8 @@ impl Unnamed {
     }
 }
 
-/// 着信に付ける「何の点呼の電話か」(始業・中間・終業)。この順に並べる
-pub const TENKO_KINDS: [&str; 3] = ["pre", "mid", "post"];
+/// 着信に付ける「何の点呼の電話か」(始業・中間・終業) と「点呼簿に登録しない」(skip。alc-migrations 286)。この順に並べる
+pub const TENKO_KINDS: [&str; 4] = ["pre", "mid", "post", "skip"];
 
 /// 位置を出す着信の古さの上限 (日。記録の残る長さ)
 pub const POSITION_DAYS: i64 = 7;

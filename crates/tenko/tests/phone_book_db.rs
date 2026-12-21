@@ -204,6 +204,8 @@ async fn tenko_kinds_are_set_by_patch_only_when_sent() {
         (json!({ "tenko_kinds": null }), json!(["pre", "post"])),
         (json!({ "tenko_kinds": [] }), json!([])),
         (json!({ "tenko_kinds": ["mid"] }), json!(["mid"])),
+        // 「点呼簿に登録しない」も同じ印として残す (alc-migrations 286)
+        (json!({ "tenko_kinds": ["skip"] }), json!(["skip"])),
     ] {
         let mut body = sent;
         body["started_at"] = json!("2026-12-01T01:00:00Z");
