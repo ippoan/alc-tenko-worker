@@ -301,6 +301,7 @@ fn failure_type_label(value: Option<&str>) -> String {
         Some("webhook_delivery_failed") => "Webhook の送信の失敗".to_owned(),
         Some("session_state_error") => "点呼のセッションの状態のエラー".to_owned(),
         Some("photo_storage_error") => "写真の保存のエラー".to_owned(),
+        Some("printer_error") => "印刷のエラー".to_owned(),
         Some("manual_report") => "手動の報告".to_owned(),
         other => or_unknown(other),
     }
@@ -1186,12 +1187,15 @@ mod tests {
             ("webhook_delivery_failed", "Webhook の送信の失敗"),
             ("session_state_error", "点呼のセッションの状態のエラー"),
             ("photo_storage_error", "写真の保存のエラー"),
+            ("printer_error", "印刷のエラー"),
             ("manual_report", "手動の報告"),
             ("other", "other"),
         ] {
             assert_eq!(failure_type_label(Some(t)), label);
         }
         assert_eq!(failure_type_label(None), UNKNOWN);
+        // 自動印刷の失敗 (Refs ippoan/alc-app#1191) を記録できる
+        assert!(crate::failures::FAILURE_TYPES.contains(&"printer_error"));
         // 記録できる種類はすべて表示を持つ
         for t in crate::failures::FAILURE_TYPES {
             assert_ne!(failure_type_label(Some(t)), t);
