@@ -10,6 +10,7 @@ use support::{
 use uuid::Uuid;
 
 const SHIFTS: &str = "/api/tenko/manager-shifts";
+const GROUPS: &str = "/api/tenko/manager-shift-groups";
 const ROSTER: &str = "/api/tenko/manager-roster";
 const SEAT: &[(&str, &str)] = &[("X-Device-Role", "device-tenko-manager")];
 
@@ -47,6 +48,43 @@ async fn member(t: Uuid, name: &str, role: &[&str], retired: bool) -> Uuid {
         .await
         .unwrap();
     id
+}
+
+/// グループを 1 つ作って id を返す
+async fn make_group(app: &App, t: Uuid, office: Uuid, name: &str, sort: i32) -> Uuid {
+    let body = json!({ "office_id": office, "name": name, "sort_order": sort });
+    let got = send(app, t, "POST", GROUPS, Some(body)).await;
+    assert_eq!(got.status, 201);
+    got.json()["id"].as_str().unwrap().parse().unwrap()
+}
+
+/// グループに入れたシフトを 1 つ作って id を返す
+async fn make_grouped(
+    app: &App,
+    t: Uuid,
+    office: Uuid,
+    group: Uuid,
+    name: &str,
+    start: &str,
+) -> Uuid {
+    let mut body = shift_input(office, name, start, "17:00", None);
+    body["group_id"] = json!(group);
+    let got = send(app, t, "POST", SHIFTS, Some(body)).await;
+    assert_eq!(got.status, 201);
+    got.json()["id"].as_str().unwrap().parse().unwrap()
+}
+
+/// 論理削除されたか
+async fn deleted_at(id: Uuid, table: &str) -> bool {
+    admin()
+        .await
+        .query_one(
+            &format!("SELECT deleted_at IS NOT NULL FROM alc_api.{table} WHERE id = $1"),
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0)
 }
 
 fn roster_uri(office: Uuid, from: &str, to: &str) -> String {
@@ -107,7 +145,7 @@ async fn shifts_are_created_updated_and_deleted() {
     let night_id: Uuid = night["id"].as_str().unwrap().parse().unwrap();
     assert_eq!(
         night,
-        json!({ "id": night_id, "office_id": east, "name": "夜", "start": "22:00", "end": "06:00", "sort_order": 0 })
+        json!({ "id": night_id, "office_id": east, "group_id": null, "name": "夜", "start": "22:00", "end": "06:00", "sort_order": 0 })
     );
     let day = make_shift(&app, t, east, &twenty, "08:00", 0).await;
     let first = make_shift(&app, t, east, "朝", "05:00", -1).await;
@@ -139,7 +177,7 @@ async fn shifts_are_created_updated_and_deleted() {
         (got.status, got.json()),
         (
             200,
-            json!({ "id": day, "office_id": east, "name": "日", "start": "08:30", "end": "17:30", "sort_order": 0 })
+            json!({ "id": day, "office_id": east, "group_id": null, "name": "日", "start": "08:30", "end": "17:30", "sort_order": 0 })
         )
     );
     let got = send(
@@ -180,16 +218,7 @@ async fn shifts_are_created_updated_and_deleted() {
     // 消す (論理削除)。消したもの・無いもの・別のテナントのものは 404
     let got = send(&app, t, "DELETE", &format!("{SHIFTS}/{first}"), None).await;
     assert_eq!((got.status, got.body.len()), (204, 0));
-    let gone: bool = admin()
-        .await
-        .query_one(
-            "SELECT deleted_at IS NOT NULL FROM alc_api.manager_shifts WHERE id = $1",
-            &[&first],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(gone);
+    assert!(deleted_at(first, "manager_shifts").await);
     for id in [first, Uuid::new_v4()] {
         let got = send(&app, t, "DELETE", &format!("{SHIFTS}/{id}"), None).await;
         assert_eq!(got.status, 404);
@@ -205,7 +234,7 @@ async fn shifts_are_created_updated_and_deleted() {
     assert_eq!(got["shifts"].as_array().unwrap().len(), 3);
     assert_eq!(
         send(&app, other, "GET", SHIFTS, None).await.json(),
-        json!({ "offices": [{ "id": theirs, "name": "別の 営業所", "company_name": null }], "shifts": [] })
+        json!({ "offices": [{ "id": theirs, "name": "別の 営業所", "company_name": null }], "groups": [], "shifts": [] })
     );
     assert!(app.logs().is_empty());
 }
@@ -497,8 +526,16 @@ async fn bad_input_and_other_roles_are_rejected() {
     let east = office(t, "架空 東", None).await;
     let shift = make_shift(&app, t, east, "日", "08:00", 0).await;
     let one = format!("{SHIFTS}/{shift}");
+    let group = make_group(&app, t, east, "1 平日", 0).await;
+    let one_group = format!("{GROUPS}/{group}");
     let span = roster_uri(east, "2026-12-01", "2026-12-01");
     let routes = [
+        (
+            "POST",
+            GROUPS.to_owned(),
+            Some(json!({ "office_id": east, "name": "2 土日" })),
+        ),
+        ("PUT", one_group.clone(), Some(json!({ "name": "1 平日" }))),
         ("GET", SHIFTS.to_owned(), None),
         (
             "POST",
@@ -517,6 +554,7 @@ async fn bad_input_and_other_roles_are_rejected() {
             Some(write(east, &["2026-12-01"], &[(shift, None)])),
         ),
         ("DELETE", one.clone(), None),
+        ("DELETE", one_group.clone(), None),
     ];
     for (method, uri, body) in routes {
         let got = call_role(&app, "viewer", method, &uri, t, body.clone()).await;
@@ -584,6 +622,37 @@ async fn bad_input_and_other_roles_are_rejected() {
             );
         }
     }
+    // グループの本文
+    let other_group = make_group(&app, t, east, "3 祝日", 0).await;
+    for (body, word) in [
+        (json!({ "office_id": east }), "invalid_body"),
+        (json!({ "office_id": "x", "name": "朝" }), "invalid_body"),
+        (json!({ "office_id": east, "name": " " }), "invalid_text"),
+        (
+            json!({ "office_id": east, "name": "あ".repeat(21) }),
+            "invalid_text",
+        ),
+    ] {
+        for (method, uri) in [
+            ("POST", GROUPS.to_owned()),
+            ("PUT", format!("{GROUPS}/{other_group}")),
+        ] {
+            let got = send(&app, t, method, &uri, Some(body.clone())).await;
+            assert_eq!(
+                (got.status, got.json()),
+                (400, json!({ "error": word })),
+                "{method} {body}"
+            );
+        }
+    }
+    // シフトの group_id が uuid でない
+    let mut body = shift_input(east, "朝", "05:00", "13:00", None);
+    body["group_id"] = json!("x");
+    let got = send(&app, t, "POST", SHIFTS, Some(body)).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (400, json!({ "error": "invalid_body" }))
+    );
 }
 
 #[tokio::test]
@@ -592,6 +661,7 @@ async fn failures_use_fixed_words() {
     let t = tenant().await;
     let east = office(t, "架空 東", None).await;
     let shift = make_shift(&rt, t, east, "架空", "08:00", 0).await;
+    let group = make_group(&rt, t, east, "架空", 0).await;
     let manager = member(t, "架空 管理", &["manager"], false).await;
     let app = build(client_as(READ_ONLY_ROLE).await);
     let one = format!("{SHIFTS}/{shift}");
@@ -609,6 +679,24 @@ async fn failures_use_fixed_words() {
             "manager shift save",
         ),
         ("DELETE", one.clone(), None, "manager shift delete"),
+        (
+            "POST",
+            GROUPS.to_owned(),
+            Some(json!({ "office_id": east, "name": "架空" })),
+            "manager shift group save",
+        ),
+        (
+            "PUT",
+            format!("{GROUPS}/{group}"),
+            Some(json!({ "name": "架空" })),
+            "manager shift group save",
+        ),
+        (
+            "DELETE",
+            format!("{GROUPS}/{group}"),
+            None,
+            "manager shift group delete",
+        ),
         (
             "PUT",
             ROSTER.to_owned(),
@@ -632,6 +720,7 @@ async fn failures_use_fixed_words() {
         &[
             "架空",
             &shift.to_string(),
+            &group.to_string(),
             &manager.to_string(),
             &east.to_string(),
         ]
@@ -652,4 +741,359 @@ async fn failures_use_fixed_words() {
             "{line}"
         );
     }
+}
+
+#[tokio::test]
+async fn groups_are_created_updated_and_deleted() {
+    let app = app().await;
+    let (t, other) = (tenant().await, tenant().await);
+    let east = office(t, "架空 東", None).await;
+    let west = office(t, "架空 西", None).await;
+    let theirs = office(other, "別の 営業所", None).await;
+
+    // 作る (前後の空白・20 文字ちょうど・順の既定は 0)
+    let got = send(
+        &app,
+        t,
+        "POST",
+        GROUPS,
+        Some(json!({ "office_id": east, "name": " 2 土日 " })),
+    )
+    .await;
+    assert_eq!(got.status, 201);
+    let weekend: Uuid = got.json()["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        got.json(),
+        json!({ "id": weekend, "office_id": east, "name": "2 土日", "sort_order": 0 })
+    );
+    let twenty = format!("1{}", "あ".repeat(19));
+    let weekday = make_group(&app, t, east, &twenty, 0).await;
+    let first = make_group(&app, t, east, "9 先頭", -1).await;
+    let wests = make_group(&app, t, west, "1 西", 0).await;
+
+    // 別のテナントの営業所・無い営業所・営業所なしには作れない
+    for body in [
+        json!({ "office_id": theirs, "name": "他" }),
+        json!({ "office_id": Uuid::new_v4(), "name": "無" }),
+        json!({ "name": "無" }),
+    ] {
+        let got = send(&app, t, "POST", GROUPS, Some(body)).await;
+        assert_eq!(
+            (got.status, got.json()),
+            (400, json!({ "error": "invalid_office" }))
+        );
+    }
+
+    // 書き換え (営業所は変えない。順を送らなければ今のまま)
+    let got = send(
+        &app,
+        t,
+        "PUT",
+        &format!("{GROUPS}/{first}"),
+        Some(json!({ "office_id": west, "name": "0 先頭" })),
+    )
+    .await;
+    assert_eq!(
+        (got.status, got.json()),
+        (
+            200,
+            json!({ "id": first, "office_id": east, "name": "0 先頭", "sort_order": -1 })
+        )
+    );
+    let got = send(
+        &app,
+        t,
+        "PUT",
+        &format!("{GROUPS}/{weekend}"),
+        Some(json!({ "name": "2 土日", "sort_order": 0 })),
+    )
+    .await;
+    assert_eq!(got.json()["sort_order"], json!(0));
+
+    // 一覧: (営業所, 順, 名前) の順。別のテナントは出ない
+    let got = send(&app, t, "GET", SHIFTS, None).await.json();
+    let mut expect: Vec<(Uuid, Uuid)> = vec![
+        (east, first),
+        (east, weekday),
+        (east, weekend),
+        (west, wests),
+    ];
+    expect.sort_by_key(|(o, _)| *o);
+    let ids: Vec<(Uuid, Uuid)> = got["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["office_id"].as_str().unwrap().parse().unwrap(),
+                g["id"].as_str().unwrap().parse().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(ids, expect);
+    assert_eq!(
+        send(&app, other, "GET", SHIFTS, None).await.json()["groups"],
+        json!([])
+    );
+
+    // 消すと、そのグループの今のシフトも消える (ほかのグループ・グループなしのシフトは残る)
+    let sat = make_grouped(&app, t, east, weekend, "E", "08:00").await;
+    let sun = make_grouped(&app, t, east, weekend, "F", "09:00").await;
+    let mon = make_grouped(&app, t, east, weekday, "A", "08:00").await;
+    let loose = make_shift(&app, t, east, "無", "08:00", 0).await;
+    let got = send(&app, t, "DELETE", &format!("{GROUPS}/{weekend}"), None).await;
+    assert_eq!((got.status, got.body.len()), (204, 0));
+    assert!(deleted_at(weekend, "manager_shift_groups").await);
+    assert!(deleted_at(sat, "manager_shifts").await);
+    assert!(deleted_at(sun, "manager_shifts").await);
+    assert!(!deleted_at(mon, "manager_shifts").await);
+    assert!(!deleted_at(loose, "manager_shifts").await);
+    // 消したもの・無いもの・別のテナントのものは 404
+    for id in [weekend, Uuid::new_v4()] {
+        let got = send(&app, t, "DELETE", &format!("{GROUPS}/{id}"), None).await;
+        assert_eq!(got.status, 404);
+        let body = json!({ "name": "x" });
+        let got = send(&app, t, "PUT", &format!("{GROUPS}/{id}"), Some(body)).await;
+        assert_eq!(got.status, 404);
+    }
+    let got = send(&app, other, "DELETE", &format!("{GROUPS}/{weekday}"), None).await;
+    assert_eq!(got.status, 404);
+    let got = send(&app, t, "DELETE", &format!("{GROUPS}/x"), None).await;
+    assert_eq!(got.status, 404);
+    let got = send(&app, t, "GET", SHIFTS, None).await.json();
+    assert_eq!(got["groups"].as_array().unwrap().len(), 3);
+    let left: Vec<Value> = got["shifts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].clone())
+        .collect();
+    assert_eq!(left.len(), 2);
+    assert!(left.contains(&json!(mon)) && left.contains(&json!(loose)));
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn shifts_belong_to_current_groups_of_their_office() {
+    let app = app().await;
+    let (t, other) = (tenant().await, tenant().await);
+    let east = office(t, "架空 東", None).await;
+    let west = office(t, "架空 西", None).await;
+    let theirs_office = office(other, "別の 営業所", None).await;
+    let weekday = make_group(&app, t, east, "1 平日", 0).await;
+    let gone = make_group(&app, t, east, "2 消す", 0).await;
+    let wests = make_group(&app, t, west, "1 西", 0).await;
+    let theirs = make_group(&app, other, theirs_office, "1 他", 0).await;
+    let got = send(&app, t, "DELETE", &format!("{GROUPS}/{gone}"), None).await;
+    assert_eq!(got.status, 204);
+
+    // 作る: 同じ営業所の今のグループなら入る
+    let mut body = shift_input(east, "A", "08:00", "17:00", None);
+    body["group_id"] = json!(weekday);
+    let got = send(&app, t, "POST", SHIFTS, Some(body)).await;
+    assert_eq!(got.status, 201);
+    assert_eq!(got.json()["group_id"], json!(weekday));
+    // null はグループなし
+    let mut body = shift_input(east, "B", "08:00", "17:00", None);
+    body["group_id"] = json!(null);
+    let got = send(&app, t, "POST", SHIFTS, Some(body)).await;
+    assert_eq!(got.status, 201);
+    assert_eq!(got.json()["group_id"], json!(null));
+    let loose: Uuid = got.json()["id"].as_str().unwrap().parse().unwrap();
+
+    // 別の営業所・消した・別のテナント・無いグループは invalid_group (作る・書き換える)
+    for group in [wests, gone, theirs, Uuid::new_v4()] {
+        let mut body = shift_input(east, "X", "08:00", "17:00", None);
+        body["group_id"] = json!(group);
+        for (method, uri) in [
+            ("POST", SHIFTS.to_owned()),
+            ("PUT", format!("{SHIFTS}/{loose}")),
+        ] {
+            let got = send(&app, t, method, &uri, Some(body.clone())).await;
+            assert_eq!(
+                (got.status, got.json()),
+                (400, json!({ "error": "invalid_group" })),
+                "{method} {group}"
+            );
+        }
+    }
+    // 営業所が無いのは invalid_office、シフトが無いのは 404 (グループより先)
+    let mut body = shift_input(Uuid::new_v4(), "X", "08:00", "17:00", None);
+    body["group_id"] = json!(wests);
+    let got = send(&app, t, "POST", SHIFTS, Some(body.clone())).await;
+    assert_eq!(got.json(), json!({ "error": "invalid_office" }));
+    let got = send(
+        &app,
+        t,
+        "PUT",
+        &format!("{SHIFTS}/{}", Uuid::new_v4()),
+        Some(body),
+    )
+    .await;
+    assert_eq!(got.status, 404);
+
+    // 書き換えでグループへ移せる・送らなければグループなしへ戻る
+    let mut body = shift_input(east, "B", "08:00", "17:00", None);
+    body["group_id"] = json!(weekday);
+    let got = send(&app, t, "PUT", &format!("{SHIFTS}/{loose}"), Some(body)).await;
+    assert_eq!(
+        (got.status, got.json()["group_id"].clone()),
+        (200, json!(weekday))
+    );
+    let body = shift_input(east, "B", "08:00", "17:00", None);
+    let got = send(&app, t, "PUT", &format!("{SHIFTS}/{loose}"), Some(body)).await;
+    assert_eq!(
+        (got.status, got.json()["group_id"].clone()),
+        (200, json!(null))
+    );
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn roster_keeps_one_group_per_day() {
+    let app = app().await;
+    let t = tenant().await;
+    let east = office(t, "架空 東", None).await;
+    let west = office(t, "架空 西", None).await;
+    let weekday = make_group(&app, t, east, "1 平日", 0).await;
+    let weekend = make_group(&app, t, east, "2 土日", 1).await;
+    let gone = make_group(&app, t, east, "3 消す", 2).await;
+    let wests = make_group(&app, t, west, "1 西", 0).await;
+    let a = make_grouped(&app, t, east, weekday, "A", "08:00").await;
+    let b = make_grouped(&app, t, east, weekday, "B", "13:00").await;
+    let e = make_grouped(&app, t, east, weekend, "E", "08:00").await;
+    let old = make_grouped(&app, t, east, gone, "Z", "08:00").await;
+    let loose = make_shift(&app, t, east, "無", "06:00", 0).await;
+    let west_shift = make_grouped(&app, t, west, wests, "W", "08:00").await;
+    let ichiro = member(t, "架空 一郎", &["manager"], false).await;
+    let jiro = member(t, "架空 次郎", &["manager"], false).await;
+    let with_group = |group: Value, dates: &[&str], entries: &[(Uuid, Option<Uuid>)]| {
+        let mut body = write(east, dates, entries);
+        body["group_id"] = group;
+        body
+    };
+    let days = ["2026-12-01", "2026-12-02"];
+    let pairs = |date: &str, got: &Value| -> Vec<Value> {
+        got["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["date"] == json!(date))
+            .map(|x| x["shift_id"].clone())
+            .collect()
+    };
+
+    // キーが無い = グループの整理をしない (グループの混ざった書き込みも通る)
+    let body = write(
+        east,
+        &days,
+        &[
+            (a, Some(ichiro)),
+            (e, Some(jiro)),
+            (loose, Some(ichiro)),
+            (old, Some(jiro)),
+        ],
+    );
+    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-02").await;
+    assert_eq!(pairs("2026-12-01", &got).len(), 4);
+
+    // 消したグループ: 期間の勤務割のシフトが指していれば deleted: true で出る
+    let got = send(&app, t, "DELETE", &format!("{GROUPS}/{gone}"), None).await;
+    assert_eq!(got.status, 204);
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-02").await;
+    assert_eq!(
+        got["groups"],
+        json!([
+            { "id": weekday, "office_id": east, "name": "1 平日", "sort_order": 0, "deleted": false },
+            { "id": weekend, "office_id": east, "name": "2 土日", "sort_order": 1, "deleted": false },
+            { "id": gone, "office_id": east, "name": "3 消す", "sort_order": 2, "deleted": true },
+        ])
+    );
+    let shift_of = |id: Uuid| -> Value {
+        got["shifts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == json!(id))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        (
+            shift_of(old)["group_id"].clone(),
+            shift_of(old)["deleted"].clone()
+        ),
+        (json!(gone), json!(true))
+    );
+    assert_eq!(shift_of(loose)["group_id"], json!(null));
+    let got = read_roster(&app, t, east, "2026-12-03", "2026-12-03").await;
+    assert_eq!(got["groups"].as_array().unwrap().len(), 2);
+
+    // グループを送ると、その日のほかのグループ (消したもの・グループなしも) の行が消える。ほかの日は残る
+    let body = with_group(json!(weekday), &["2026-12-01"], &[(b, Some(jiro))]);
+    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-02").await;
+    assert_eq!(pairs("2026-12-01", &got), vec![json!(a), json!(b)]);
+    assert_eq!(pairs("2026-12-02", &got).len(), 4);
+    // null = グループなし
+    let body = with_group(json!(null), &["2026-12-02"], &[(loose, None)]);
+    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-02").await;
+    assert_eq!(pairs("2026-12-02", &got), Vec::<Value>::new());
+    // 別の営業所の勤務割は消さない
+    let body = write(west, &["2026-12-01"], &[(west_shift, Some(ichiro))]);
+    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
+    let body = with_group(json!(weekend), &["2026-12-01"], &[(e, Some(ichiro))]);
+    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-01").await;
+    assert_eq!(pairs("2026-12-01", &got), vec![json!(e)]);
+    let got = read_roster(&app, t, west, "2026-12-01", "2026-12-01").await;
+    assert_eq!(pairs("2026-12-01", &got), vec![json!(west_shift)]);
+
+    // 送ったグループに属さないシフトは invalid_shift、今のグループでなければ invalid_group (何も書かない)
+    for (body, word) in [
+        (
+            with_group(
+                json!(weekday),
+                &["2026-12-01"],
+                &[(a, Some(ichiro)), (e, None)],
+            ),
+            "invalid_shift",
+        ),
+        (
+            with_group(json!(weekday), &["2026-12-01"], &[(loose, Some(ichiro))]),
+            "invalid_shift",
+        ),
+        (
+            with_group(json!(null), &["2026-12-01"], &[(a, Some(ichiro))]),
+            "invalid_shift",
+        ),
+        (
+            with_group(json!(gone), &["2026-12-01"], &[(a, Some(ichiro))]),
+            "invalid_group",
+        ),
+        (
+            with_group(json!(wests), &["2026-12-01"], &[(a, Some(ichiro))]),
+            "invalid_group",
+        ),
+        (
+            with_group(json!(Uuid::new_v4()), &["2026-12-01"], &[(a, Some(ichiro))]),
+            "invalid_group",
+        ),
+        (
+            with_group(json!("x"), &["2026-12-01"], &[(a, Some(ichiro))]),
+            "invalid_body",
+        ),
+    ] {
+        let got = send(&app, t, "PUT", ROSTER, Some(body)).await;
+        assert_eq!(
+            (got.status, got.json()),
+            (400, json!({ "error": word })),
+            "{word}"
+        );
+    }
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-01").await;
+    assert_eq!(pairs("2026-12-01", &got), vec![json!(e)]);
+    assert!(app.logs().is_empty());
 }
