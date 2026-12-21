@@ -34,7 +34,7 @@ use crate::records::time;
 use crate::{set_device_dev, AppState};
 
 /// 記録できる故障の種類 (rust と同じ)
-pub const FAILURE_TYPES: [&str; 8] = [
+pub const FAILURE_TYPES: [&str; 9] = [
     "face_recognition_error",
     "measurement_recording_failed",
     "kiosk_offline",
@@ -42,6 +42,7 @@ pub const FAILURE_TYPES: [&str; 8] = [
     "webhook_delivery_failed",
     "session_state_error",
     "photo_storage_error",
+    "printer_error",
     "manual_report",
 ];
 
