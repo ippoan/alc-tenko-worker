@@ -53,6 +53,7 @@ pub mod fire;
 pub mod it_pending;
 pub mod jp_holiday;
 pub mod mail;
+pub mod manager_short_names;
 pub mod measurement_marks;
 pub mod models;
 pub mod office_short_names;
@@ -142,6 +143,7 @@ pub fn router() -> Router<AppState> {
         .merge(filing_archives::router())
         .merge(filings::router())
         .merge(measurement_marks::router())
+        .merge(manager_short_names::router())
         .merge(office_short_names::router())
         .merge(offices::router())
         .merge(phone_book::router())
