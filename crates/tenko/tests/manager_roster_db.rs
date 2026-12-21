@@ -978,6 +978,38 @@ async fn shifts_belong_to_current_groups_of_their_office() {
     assert!(app.logs().is_empty());
 }
 
+/// 日のグループの組 (`days`) を (日, グループ) で
+fn days_of(got: &Value) -> Vec<(Value, Value)> {
+    got["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["date"].clone(), d["group_id"].clone()))
+        .collect()
+}
+
+/// その日の勤務割のシフト (シフトの順)
+fn shifts_on(date: &str, got: &Value) -> Vec<Value> {
+    got["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["date"] == json!(date))
+        .map(|x| x["shift_id"].clone())
+        .collect()
+}
+
+fn with_group(
+    office: Uuid,
+    group: Value,
+    dates: &[&str],
+    entries: &[(Uuid, Option<Uuid>)],
+) -> Value {
+    let mut body = write(office, dates, entries);
+    body["group_id"] = group;
+    body
+}
+
 #[tokio::test]
 async fn roster_keeps_one_group_per_day() {
     let app = app().await;
@@ -996,41 +1028,58 @@ async fn roster_keeps_one_group_per_day() {
     let west_shift = make_grouped(&app, t, west, wests, "W", "08:00").await;
     let ichiro = member(t, "架空 一郎", &["manager"], false).await;
     let jiro = member(t, "架空 次郎", &["manager"], false).await;
-    let with_group = |group: Value, dates: &[&str], entries: &[(Uuid, Option<Uuid>)]| {
-        let mut body = write(east, dates, entries);
-        body["group_id"] = group;
-        body
-    };
-    let days = ["2026-12-01", "2026-12-02"];
-    let pairs = |date: &str, got: &Value| -> Vec<Value> {
-        got["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|x| x["date"] == json!(date))
-            .map(|x| x["shift_id"].clone())
-            .collect()
+    let put = |body: Value| {
+        let app = &app;
+        async move { send(app, t, "PUT", ROSTER, Some(body)).await.status }
     };
 
-    // キーが無い = グループの整理をしない (グループの混ざった書き込みも通る)
+    // 初めはどの日もグループ未定
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-05").await;
+    assert_eq!(days_of(&got), vec![]);
+
+    // 日にグループだけを割り当てる (entries は 0 件)
+    let body = with_group(east, json!(weekday), &["2026-12-02", "2026-12-01"], &[]);
+    assert_eq!(put(body).await, 204);
+    let body = with_group(east, json!(gone), &["2026-12-03", "2026-12-04"], &[]);
+    assert_eq!(put(body).await, 204);
+    // キー無しで人を入れる (日のグループのシフトだけ)
     let body = write(
         east,
-        &days,
-        &[
-            (a, Some(ichiro)),
-            (e, Some(jiro)),
-            (loose, Some(ichiro)),
-            (old, Some(jiro)),
-        ],
+        &["2026-12-01", "2026-12-02"],
+        &[(a, Some(ichiro)), (b, Some(jiro))],
     );
-    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
-    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-02").await;
-    assert_eq!(pairs("2026-12-01", &got).len(), 4);
+    assert_eq!(put(body).await, 204);
+    let body = write(east, &["2026-12-03"], &[(old, Some(jiro))]);
+    assert_eq!(put(body).await, 204);
+    // グループ未定の日はグループなしのシフト
+    let body = write(east, &["2026-12-05"], &[(loose, Some(ichiro))]);
+    assert_eq!(put(body).await, 204);
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-05").await;
+    assert_eq!(
+        days_of(&got),
+        vec![
+            (json!("2026-12-01"), json!(weekday)),
+            (json!("2026-12-02"), json!(weekday)),
+            (json!("2026-12-03"), json!(gone)),
+            (json!("2026-12-04"), json!(gone)),
+        ]
+    );
+    assert_eq!(shifts_on("2026-12-01", &got), vec![json!(a), json!(b)]);
+    assert_eq!(shifts_on("2026-12-05", &got), vec![json!(loose)]);
+    // 期間の外の日は出ない
+    let got = read_roster(&app, t, east, "2026-12-02", "2026-12-03").await;
+    assert_eq!(
+        days_of(&got),
+        vec![
+            (json!("2026-12-02"), json!(weekday)),
+            (json!("2026-12-03"), json!(gone)),
+        ]
+    );
 
-    // 消したグループ: 期間の勤務割のシフトが指していれば deleted: true で出る
+    // 消したグループ: 期間の勤務割のシフト・日のグループが指していれば deleted: true で出る。日の行は残る
     let got = send(&app, t, "DELETE", &format!("{GROUPS}/{gone}"), None).await;
     assert_eq!(got.status, 204);
-    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-02").await;
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-03").await;
     assert_eq!(
         got["groups"],
         json!([
@@ -1056,34 +1105,85 @@ async fn roster_keeps_one_group_per_day() {
         (json!(gone), json!(true))
     );
     assert_eq!(shift_of(loose)["group_id"], json!(null));
-    let got = read_roster(&app, t, east, "2026-12-03", "2026-12-03").await;
+    // 勤務割の行が無くても、日のグループが指していれば出る
+    let got = read_roster(&app, t, east, "2026-12-04", "2026-12-04").await;
+    assert_eq!(days_of(&got), vec![(json!("2026-12-04"), json!(gone))]);
+    let deleted: Vec<(Value, Value)> = got["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| (g["id"].clone(), g["deleted"].clone()))
+        .collect();
+    assert_eq!(
+        deleted,
+        vec![
+            (json!(weekday), json!(false)),
+            (json!(weekend), json!(false)),
+            (json!(gone), json!(true)),
+        ]
+    );
+    let got = read_roster(&app, t, east, "2026-12-05", "2026-12-05").await;
     assert_eq!(got["groups"].as_array().unwrap().len(), 2);
 
-    // グループを送ると、その日のほかのグループ (消したもの・グループなしも) の行が消える。ほかの日は残る
-    let body = with_group(json!(weekday), &["2026-12-01"], &[(b, Some(jiro))]);
-    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
-    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-02").await;
-    assert_eq!(pairs("2026-12-01", &got), vec![json!(a), json!(b)]);
-    assert_eq!(pairs("2026-12-02", &got).len(), 4);
-    // null = グループなし
-    let body = with_group(json!(null), &["2026-12-02"], &[(loose, None)]);
-    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
-    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-02").await;
-    assert_eq!(pairs("2026-12-02", &got), Vec::<Value>::new());
-    // 別の営業所の勤務割は消さない
-    let body = write(west, &["2026-12-01"], &[(west_shift, Some(ichiro))]);
-    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
-    let body = with_group(json!(weekend), &["2026-12-01"], &[(e, Some(ichiro))]);
-    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
-    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-01").await;
-    assert_eq!(pairs("2026-12-01", &got), vec![json!(e)]);
+    // グループを替えると、その日のほかのグループの行が消える。ほかの日は残る
+    let body = with_group(east, json!(weekend), &["2026-12-01"], &[]);
+    assert_eq!(put(body).await, 204);
+    let body = with_group(east, json!(weekend), &["2026-12-03"], &[(e, Some(ichiro))]);
+    assert_eq!(put(body).await, 204);
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-05").await;
+    assert_eq!(
+        days_of(&got),
+        vec![
+            (json!("2026-12-01"), json!(weekend)),
+            (json!("2026-12-02"), json!(weekday)),
+            (json!("2026-12-03"), json!(weekend)),
+            (json!("2026-12-04"), json!(gone)),
+        ]
+    );
+    assert_eq!(shifts_on("2026-12-01", &got), Vec::<Value>::new());
+    assert_eq!(shifts_on("2026-12-02", &got), vec![json!(a), json!(b)]);
+    assert_eq!(shifts_on("2026-12-03", &got), vec![json!(e)]);
+
+    // null = グループ未定へ戻す: 日の行とグループの付いた行が消え、グループなしの行は残る
+    let body = with_group(east, json!(null), &["2026-12-02", "2026-12-05"], &[]);
+    assert_eq!(put(body).await, 204);
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-05").await;
+    assert_eq!(
+        days_of(&got),
+        vec![
+            (json!("2026-12-01"), json!(weekend)),
+            (json!("2026-12-03"), json!(weekend)),
+            (json!("2026-12-04"), json!(gone)),
+        ]
+    );
+    assert_eq!(shifts_on("2026-12-02", &got), Vec::<Value>::new());
+    assert_eq!(shifts_on("2026-12-05", &got), vec![json!(loose)]);
+    // null でグループなしのシフトを入れる
+    let body = with_group(east, json!(null), &["2026-12-02"], &[(loose, Some(jiro))]);
+    assert_eq!(put(body).await, 204);
+    let got = read_roster(&app, t, east, "2026-12-02", "2026-12-02").await;
+    assert_eq!(shifts_on("2026-12-02", &got), vec![json!(loose)]);
+    assert_eq!(days_of(&got), vec![]);
+
+    // 別の営業所の勤務割・日のグループは変えない
+    let body = with_group(
+        west,
+        json!(wests),
+        &["2026-12-01"],
+        &[(west_shift, Some(ichiro))],
+    );
+    assert_eq!(put(body).await, 204);
+    let body = with_group(east, json!(weekday), &["2026-12-01"], &[(a, Some(jiro))]);
+    assert_eq!(put(body).await, 204);
     let got = read_roster(&app, t, west, "2026-12-01", "2026-12-01").await;
-    assert_eq!(pairs("2026-12-01", &got), vec![json!(west_shift)]);
+    assert_eq!(shifts_on("2026-12-01", &got), vec![json!(west_shift)]);
+    assert_eq!(days_of(&got), vec![(json!("2026-12-01"), json!(wests))]);
 
     // 送ったグループに属さないシフトは invalid_shift、今のグループでなければ invalid_group (何も書かない)
     for (body, word) in [
         (
             with_group(
+                east,
                 json!(weekday),
                 &["2026-12-01"],
                 &[(a, Some(ichiro)), (e, None)],
@@ -1091,29 +1191,35 @@ async fn roster_keeps_one_group_per_day() {
             "invalid_shift",
         ),
         (
-            with_group(json!(weekday), &["2026-12-01"], &[(loose, Some(ichiro))]),
+            with_group(
+                east,
+                json!(weekday),
+                &["2026-12-01"],
+                &[(loose, Some(ichiro))],
+            ),
             "invalid_shift",
         ),
         (
-            with_group(json!(null), &["2026-12-01"], &[(a, Some(ichiro))]),
+            with_group(east, json!(null), &["2026-12-01"], &[(a, Some(ichiro))]),
             "invalid_shift",
         ),
         (
-            with_group(json!(gone), &["2026-12-01"], &[(a, Some(ichiro))]),
+            with_group(east, json!(gone), &["2026-12-01"], &[]),
             "invalid_group",
         ),
         (
-            with_group(json!(wests), &["2026-12-01"], &[(a, Some(ichiro))]),
+            with_group(east, json!(wests), &["2026-12-01"], &[]),
             "invalid_group",
         ),
         (
-            with_group(json!(Uuid::new_v4()), &["2026-12-01"], &[(a, Some(ichiro))]),
+            with_group(east, json!(Uuid::new_v4()), &["2026-12-01"], &[]),
             "invalid_group",
         ),
         (
-            with_group(json!("x"), &["2026-12-01"], &[(a, Some(ichiro))]),
+            with_group(east, json!("x"), &["2026-12-01"], &[]),
             "invalid_body",
         ),
+        (with_group(east, json!(weekend), &[], &[]), "invalid_body"),
     ] {
         let got = send(&app, t, "PUT", ROSTER, Some(body)).await;
         assert_eq!(
@@ -1123,6 +1229,80 @@ async fn roster_keeps_one_group_per_day() {
         );
     }
     let got = read_roster(&app, t, east, "2026-12-01", "2026-12-01").await;
-    assert_eq!(pairs("2026-12-01", &got), vec![json!(e)]);
+    assert_eq!(shifts_on("2026-12-01", &got), vec![json!(a)]);
+    assert_eq!(days_of(&got), vec![(json!("2026-12-01"), json!(weekday))]);
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn roster_without_group_key_follows_day_groups() {
+    let app = app().await;
+    let t = tenant().await;
+    let east = office(t, "架空 東", None).await;
+    let weekday = make_group(&app, t, east, "1 平日", 0).await;
+    let weekend = make_group(&app, t, east, "2 土日", 1).await;
+    let a = make_grouped(&app, t, east, weekday, "A", "08:00").await;
+    let e = make_grouped(&app, t, east, weekend, "E", "08:00").await;
+    let loose = make_shift(&app, t, east, "無", "06:00", 0).await;
+    let ichiro = member(t, "架空 一郎", &["manager"], false).await;
+    let body = with_group(east, json!(weekday), &["2026-12-01"], &[]);
+    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
+
+    // 12/1 = 平日、12/2 = グループ未定。合わない組が 1 つでもあれば全体を断る (外す null も同じ)
+    for body in [
+        write(east, &["2026-12-01"], &[(e, Some(ichiro))]),
+        write(east, &["2026-12-02"], &[(a, Some(ichiro))]),
+        write(east, &["2026-12-01"], &[(loose, Some(ichiro))]),
+        write(east, &["2026-12-01", "2026-12-02"], &[(a, Some(ichiro))]),
+        write(
+            east,
+            &["2026-12-01", "2026-12-02"],
+            &[(loose, Some(ichiro))],
+        ),
+        write(east, &["2026-12-01"], &[(a, Some(ichiro)), (e, None)]),
+        write(east, &["2026-12-01"], &[(loose, None)]),
+    ] {
+        let got = send(&app, t, "PUT", ROSTER, Some(body.clone())).await;
+        assert_eq!(
+            (got.status, got.json()),
+            (400, json!({ "error": "invalid_day_group" })),
+            "{body}"
+        );
+    }
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-02").await;
+    assert_eq!(got["entries"], json!([]));
+    // 運行管理者でない社員より、日のグループの検めが先
+    let got = send(
+        &app,
+        t,
+        "PUT",
+        ROSTER,
+        Some(write(east, &["2026-12-02"], &[(a, Some(Uuid::new_v4()))])),
+    )
+    .await;
+    assert_eq!(got.json(), json!({ "error": "invalid_day_group" }));
+
+    // 合えば通る (グループの日にそのグループのシフト、未定の日にグループなしのシフト)
+    let body = write(east, &["2026-12-01"], &[(a, Some(ichiro))]);
+    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
+    let body = write(east, &["2026-12-02"], &[(loose, Some(ichiro))]);
+    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-02").await;
+    assert_eq!(
+        got["entries"],
+        json!([
+            entry("2026-12-01", a, ichiro, "架空 一郎", None),
+            entry("2026-12-02", loose, ichiro, "架空 一郎", None),
+        ])
+    );
+    // 外す (null) も合えば通る。日のグループは変えない
+    let body = write(east, &["2026-12-01"], &[(a, None)]);
+    assert_eq!(send(&app, t, "PUT", ROSTER, Some(body)).await.status, 204);
+    let got = read_roster(&app, t, east, "2026-12-01", "2026-12-02").await;
+    assert_eq!(
+        got["entries"],
+        json!([entry("2026-12-02", loose, ichiro, "架空 一郎", None)])
+    );
+    assert_eq!(days_of(&got), vec![(json!("2026-12-01"), json!(weekday))]);
     assert!(app.logs().is_empty());
 }
