@@ -34,6 +34,8 @@ macro_rules! is_manager {
         "e.deleted_at IS NULL AND e.retire_date IS NULL AND 'manager' = ANY (e.role)"
     };
 }
+/// 勤務割 ([`crate::manager_roster`]) も同じ条件で検める
+pub(crate) use is_manager;
 
 #[derive(Debug, Deserialize)]
 pub struct ManagerInput {
