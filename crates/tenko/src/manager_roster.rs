@@ -4,8 +4,10 @@
 //! **どの口も運行管理者席の鍵・admin・ログインした運行管理者だけ** (ほかは 403。[`crate::phone_calls::guard`]。席の PC で編集する)。
 //!
 //! シフトは営業所ごとの**グループ** (alc-migrations 290 の `manager_shift_groups`。「平日 = A〜D」「土日 = E・F」など) に入れられる
-//! (`group_id`。null = グループなし)。日ごとのグループを覚える表は無く、その日の勤務割の行が指すシフトのグループがその日のグループ
-//! (`PUT /tenko/manager-roster` に `group_id` を送ると、その日のほかのグループの行を消すので 1 日 1 グループに収まる)。
+//! (`group_id`。null = グループなし)。日 (複数) にグループを割り当ててから人を入れる 2 段で、日のグループは
+//! `manager_duty_days` (alc-migrations 291。1 営業所 1 日 1 グループ) に覚える。**行の無い日 = グループ未定** で、勤務割の行からの
+//! 推定はしない。グループなしのシフトは、グループ未定の日にだけ入れられる。日のグループの割り当ても `PUT /tenko/manager-roster`
+//! (`group_id` を付けて `entries` を 0 件で送る)。グループを消しても日の行は消したグループを指して残る (画面が「(削除済み)」と出す)。
 //!
 //! - `GET /tenko/manager-shifts` — `{"offices": [{"id", "name", "company_name"}], "groups": [グループ], "shifts": [シフト]}`。営業所は全部を
 //!   (名称, 事業者名, id) の順 (`GET /tenko/offices` は admin だけなので、営業所を選べるように最小の欄だけ返す)。
@@ -24,17 +26,23 @@
 //!   `group_id` は送った値 (送らなければ null) に替える。`sort_order` を送らなければ今のまま。無い・消したシフトは 404
 //! - `DELETE /tenko/manager-shifts/{id}` — 204 (論理削除 = `deleted_at`。入っている勤務割は残す)。無い・消したシフトは 404
 //! - `GET /tenko/manager-roster?office_id=&from=YYYY-MM-DD&to=YYYY-MM-DD` (from ≦ to、62 日まで) —
-//!   `{"groups": [グループ + "deleted"], "shifts": [シフト + "deleted"], "entries": [{"date", "shift_id", "employee_id", "name", "short_name"}]}`。
-//!   グループはその営業所の今のものと、期間の勤務割のシフトが指す消したもの ((`sort_order`, 名前) の順)。シフトはその営業所の今のものと、
-//!   期間の勤務割が指す消したもの。`name` は社員の氏名、`short_name` は運行管理者の略称 (無ければ null)。entries は (日, シフトの順) の順
-//! - `PUT /tenko/manager-roster` — 本文 `{"office_id", "group_id"?, "dates": ["YYYY-MM-DD", …] (1〜62 件), "entries": [{"shift_id", "employee_id" | null}] (1〜20 件)}`
-//!   → 204。日 × 組を 1 つの transaction で入れる (`employee_id` が null の組は消す)。「前の日を写す」「まとめて入れる」は画面がこの口で行う。
-//!   `group_id` は**送らなければ今のまま** (グループの整理をしない)。送ったとき (null = グループなし) は、entries のシフトが全部そのグループの
-//!   ものであることを検め、`dates` の各日の**ほかのグループ (消したシフトも含む) の勤務割を消してから**入れる
+//!   `{"groups": [グループ + "deleted"], "shifts": [シフト + "deleted"], "days": [{"date", "group_id"}], "entries": [{"date", "shift_id", "employee_id", "name", "short_name"}]}`。
+//!   グループはその営業所の今のものと、期間の勤務割のシフト・期間の日のグループが指す消したもの ((`sort_order`, 名前) の順)。シフトはその営業所の
+//!   今のものと、期間の勤務割が指す消したもの。`days` は期間の `manager_duty_days` の行だけ (日の順。無い日 = グループ未定)。
+//!   `name` は社員の氏名、`short_name` は運行管理者の略称 (無ければ null)。entries は (日, シフトの順) の順
+//! - `PUT /tenko/manager-roster` — 本文 `{"office_id", "group_id"?, "dates": ["YYYY-MM-DD", …] (1〜62 件), "entries": [{"shift_id", "employee_id" | null}] (1〜20 件。`group_id` を送ったときは 0〜20 件)}`
+//!   → 204。日 × 組を 1 つの transaction で入れる (`employee_id` が null の組は消す)。「前の日を写す」「まとめて入れる」「人から入れる」は画面がこの口で行う。
+//!   - `group_id` が uuid: その営業所の今のグループで、entries のシフトが全部そのグループのものであることを検め、`dates` の各日のグループを
+//!     それにし (`manager_duty_days` を upsert)、その日の**ほかのグループ (消したシフト・グループなしも含む) の勤務割を消してから**入れる
+//!   - `group_id` が null: `dates` の各日をグループ未定に戻し (`manager_duty_days` の行を消す)、その日の**グループの付いたシフトの勤務割を消す**。
+//!     entries はグループなしのシフトだけ
+//!   - `group_id` を送らない: 日のグループは変えない。entries の各シフトが `dates` の各日のグループのものであること (グループなしのシフトは、
+//!     その日がグループ未定のときだけ) を検め、合わなければ全体を `invalid_day_group` で断る (`employee_id` が null の組も同じ)
 //!
 //! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_text` (シフト・グループの名前 1〜20 文字)・`invalid_time` (`HH:MM` でない)・
 //! `invalid_office` (同じテナントの営業所でない)・`invalid_group` (その営業所の今のグループでない)・
 //! `invalid_shift` (その営業所の今のシフトでない。同じシフトが 2 つ。送った `group_id` のシフトでない)・
+//! `invalid_day_group` (`group_id` を送らずに、日のグループと違うシフトを入れる)・
 //! `invalid_employee` (在籍の運行管理者でない。[`crate::manager_short_names`] と同じ条件)・`invalid_date`・`too_many` (件数・日数の上限)。
 //! dev の軸は持たない (略称と同じ)。ログ・エラー応答は固定の語だけ。
 
@@ -139,6 +147,26 @@ pub struct Entry {
 }
 
 impl TxOutput for Entry {}
+
+/// 日のグループ (`manager_duty_days` の 1 行)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Day {
+    pub date: NaiveDate,
+    pub group_id: Uuid,
+}
+
+impl TxOutput for Day {}
+
+/// 勤務割の期間の中身
+#[derive(Debug, Clone, PartialEq)]
+pub struct Roster {
+    pub groups: Vec<RosterGroup>,
+    pub shifts: Vec<RosterShift>,
+    pub days: Vec<Day>,
+    pub entries: Vec<Entry>,
+}
+
+impl TxOutput for Roster {}
 
 #[derive(Debug, Deserialize)]
 pub struct RosterFilter {
@@ -262,7 +290,7 @@ pub mod sql {
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL";
     pub const OFFICE_EXISTS: &str =
         "SELECT EXISTS (SELECT 1 FROM alc_api.tenko_offices WHERE tenant_id = $1 AND id = $2)";
-    /// その営業所の今のグループと、期間 ($3〜$4) の勤務割のシフトが指す消したグループ
+    /// その営業所の今のグループと、期間 ($3〜$4) の勤務割のシフト・日のグループが指す消したグループ
     pub const ROSTER_GROUPS: &str = concat!(
         "SELECT ",
         group_cols!(),
@@ -270,9 +298,14 @@ pub mod sql {
          WHERE g.tenant_id = $1 AND g.office_id = $2 AND (g.deleted_at IS NULL OR EXISTS ( \
            SELECT 1 FROM alc_api.manager_duty_roster r \
            JOIN alc_api.manager_shifts s ON s.tenant_id = r.tenant_id AND s.id = r.shift_id \
-           WHERE r.tenant_id = $1 AND s.group_id = g.id AND r.duty_date BETWEEN $3 AND $4)) \
+           WHERE r.tenant_id = $1 AND s.group_id = g.id AND r.duty_date BETWEEN $3 AND $4) OR EXISTS ( \
+           SELECT 1 FROM alc_api.manager_duty_days d \
+           WHERE d.tenant_id = $1 AND d.office_id = $2 AND d.group_id = g.id AND d.duty_date BETWEEN $3 AND $4)) \
          ORDER BY g.sort_order, g.name, g.id"
     );
+    /// 期間 ($3〜$4) の日のグループ (行の無い日 = グループ未定)
+    pub const ROSTER_DAYS: &str = "SELECT duty_date, group_id FROM alc_api.manager_duty_days \
+         WHERE tenant_id = $1 AND office_id = $2 AND duty_date BETWEEN $3 AND $4 ORDER BY duty_date";
     /// その営業所の今のシフトと、期間 ($3〜$4) の勤務割が指す消したシフト
     pub const ROSTER_SHIFTS: &str = concat!(
         "SELECT ",
@@ -298,6 +331,18 @@ pub mod sql {
     pub const CLEAR_OTHER_GROUPS: &str = "DELETE FROM alc_api.manager_duty_roster r USING alc_api.manager_shifts s \
          WHERE $4 AND r.tenant_id = $1 AND s.tenant_id = $1 AND s.id = r.shift_id AND s.office_id = $2 \
          AND r.duty_date = ANY ($3) AND s.group_id IS DISTINCT FROM $5::uuid";
+    /// 日 $3 × シフト $4 のうち、シフトのグループが日のグループ (行が無ければ NULL = グループなし) と違う組の数
+    pub const DAY_GROUP_MISMATCHES: &str = "SELECT count(*) FROM unnest($3::date[]) AS d (day) \
+         CROSS JOIN alc_api.manager_shifts s \
+         LEFT JOIN alc_api.manager_duty_days dd ON dd.tenant_id = $1 AND dd.office_id = $2 AND dd.duty_date = d.day \
+         WHERE s.tenant_id = $1 AND s.id = ANY ($4) AND s.group_id IS DISTINCT FROM dd.group_id";
+    /// 営業所 $2 の日 $3 のグループを $4 にする ($4 が null ならグループ未定 = 行を消す)
+    pub const SET_DAYS: &str = "WITH gone AS (DELETE FROM alc_api.manager_duty_days \
+         WHERE $4::uuid IS NULL AND tenant_id = $1 AND office_id = $2 AND duty_date = ANY ($3)) \
+         INSERT INTO alc_api.manager_duty_days (tenant_id, office_id, duty_date, group_id) \
+         SELECT $1, $2, d.day, $4 FROM unnest($3::date[]) AS d (day) WHERE $4::uuid IS NOT NULL \
+         ON CONFLICT (tenant_id, office_id, duty_date) \
+         DO UPDATE SET group_id = EXCLUDED.group_id, updated_at = now()";
     /// $2 のうち、在籍の運行管理者の数 ([`crate::manager_short_names`] と同じ条件)
     pub const MANAGERS: &str = concat!(
         "SELECT count(*) FROM alc_api.employees e WHERE e.tenant_id = $1 AND e.id = ANY ($2) AND ",
@@ -537,7 +582,7 @@ pub async fn roster(
     office_id: Uuid,
     from: NaiveDate,
     to: NaiveDate,
-) -> Result<Option<(Vec<RosterGroup>, Vec<RosterShift>, Vec<Entry>)>, Error> {
+) -> Result<Option<Roster>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let (t, o) = ((&tenant_id as _, Type::UUID), (&office_id as _, Type::UUID));
@@ -550,6 +595,7 @@ pub async fn roster(
             let span = [t, o, (&from, Type::DATE), (&to, Type::DATE)];
             let groups = tx.query_typed(sql::ROSTER_GROUPS, &span).await?;
             let shifts = tx.query_typed(sql::ROSTER_SHIFTS, &span).await?;
+            let days = tx.query_typed(sql::ROSTER_DAYS, &span).await?;
             let entries = tx.query_typed(sql::ROSTER_ENTRIES, &span).await?;
             let groups = groups
                 .iter()
@@ -575,7 +621,19 @@ pub async fn roster(
                     short_name: r.get(4),
                 })
                 .collect();
-            Ok(Some((groups, shifts, entries)))
+            let days = days
+                .iter()
+                .map(|r| Day {
+                    date: r.get(0),
+                    group_id: r.get(1),
+                })
+                .collect();
+            Ok(Some(Roster {
+                groups,
+                shifts,
+                days,
+                entries,
+            }))
         })
     })
     .await
@@ -592,7 +650,8 @@ pub struct RosterWrite {
 }
 
 pub fn check_roster(input: RosterInput) -> Result<RosterWrite, &'static str> {
-    if input.dates.is_empty() || input.entries.is_empty() {
+    // entries の 0 件は、日のグループだけを割り当てる (`group_id` を送った) ときだけ
+    if input.dates.is_empty() || (input.entries.is_empty() && input.group_id.is_none()) {
         return Err("invalid_body");
     }
     if input.dates.len() > MAX_DAYS || input.entries.len() > MAX_ENTRIES {
@@ -668,6 +727,23 @@ pub async fn write_roster(
             if current.get::<_, i64>(0) != shifts.len() as i64 {
                 return Ok(Some(Refused("invalid_shift")));
             }
+            let days = (&w.dates as _, Type::DATE_ARRAY);
+            if !tidy_groups {
+                let off = tx
+                    .query_typed_one(
+                        sql::DAY_GROUP_MISMATCHES,
+                        &[
+                            t.clone(),
+                            o.clone(),
+                            days.clone(),
+                            (&shifts, Type::UUID_ARRAY),
+                        ],
+                    )
+                    .await?;
+                if off.get::<_, i64>(0) != 0 {
+                    return Ok(Some(Refused("invalid_day_group")));
+                }
+            }
             let mut people: Vec<Uuid> = w.entries.iter().filter_map(|e| e.1).collect();
             people.sort_unstable();
             people.dedup();
@@ -682,7 +758,13 @@ pub async fn write_roster(
             let cleared: Vec<Uuid> = cleared.iter().map(|e| e.0).collect();
             let fill_shifts: Vec<Uuid> = filled.iter().map(|e| e.0).collect();
             let fill_people: Vec<Uuid> = filled.iter().filter_map(|e| e.1).collect();
-            let days = (&w.dates as _, Type::DATE_ARRAY);
+            if tidy_groups {
+                tx.execute_typed(
+                    sql::SET_DAYS,
+                    &[t.clone(), o.clone(), days.clone(), g.clone()],
+                )
+                .await?;
+            }
             tx.execute_typed(
                 sql::CLEAR_OTHER_GROUPS,
                 &[t.clone(), o, days.clone(), flag, g],
@@ -937,9 +1019,12 @@ async fn roster_handler(
     let (office_id, from, to) = check_span(filter).map_err(bad)?;
     let got = roster(&mut *state.pg.lock().await, tenant_id, office_id, from, to).await;
     match got {
-        Ok(Some((groups, shifts, entries))) => Ok(Json(
-            json!({ "groups": groups, "shifts": shifts, "entries": entries }),
-        )
+        Ok(Some(r)) => Ok(Json(json!({
+            "groups": r.groups,
+            "shifts": r.shifts,
+            "days": r.days,
+            "entries": r.entries,
+        }))
         .into_response()),
         Ok(None) => Err(bad("invalid_office")),
         Err(e) => Ok(state.db_fail("manager roster list", &e).into_response()),
