@@ -558,3 +558,30 @@ async fn webhooks_crud() {
         204
     );
 }
+
+/// 自動印刷の失敗を機器故障として記録できる (alc-migrations 289 の CHECK。Refs ippoan/alc-app#1191)
+#[tokio::test]
+async fn failure_printer_error() {
+    let app = app().await;
+    let t = tenant().await;
+    let a = call(
+        &app,
+        "POST",
+        "/api/tenko/equipment-failures",
+        Some(t),
+        Some(json!({ "failure_type": "printer_error", "description": "印刷できない" })),
+    )
+    .await;
+    assert_eq!(a.status, 201);
+    assert_eq!(a.json()["failure_type"], "printer_error");
+    let list = call(
+        &app,
+        "GET",
+        "/api/tenko/equipment-failures?failure_type=printer_error",
+        Some(t),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(list["total"], 1);
+}
