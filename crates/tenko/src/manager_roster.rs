@@ -7,8 +7,10 @@
 //! (`group_id`。null = グループなし)。日ごとのグループを覚える表は無く、その日の勤務割の行が指すシフトのグループがその日のグループ
 //! (`PUT /tenko/manager-roster` に `group_id` を送ると、その日のほかのグループの行を消すので 1 日 1 グループに収まる)。
 //!
-//! - `GET /tenko/manager-shifts` — `{"offices": [{"id", "name", "company_name"}], "groups": [グループ], "shifts": [シフト]}`。営業所は全部を名称の順
-//!   (`GET /tenko/offices` は admin だけなので、営業所を選べるように最小の欄だけ返す)。グループは消したものを除く全営業所ぶんを
+//! - `GET /tenko/manager-shifts` — `{"offices": [{"id", "name", "company_name"}], "groups": [グループ], "shifts": [シフト]}`。営業所は全部を
+//!   (名称, 事業者名, id) の順 (`GET /tenko/offices` は admin だけなので、営業所を選べるように最小の欄だけ返す)。
+//!   `company_name` は営業所に結び付けた事業者 (`tenko_offices.company_id` → `tenko_companies.name`) の名前で、事業者が無ければ
+//!   営業所の旧 `company_name` (互換のために残した欄。どちらも無ければ null)。グループは消したものを除く全営業所ぶんを
 //!   (営業所, `sort_order`, 名前) の順。グループ 1 件 = `{"id", "office_id", "name", "sort_order"}`。シフトは消したものを除く全営業所ぶんを
 //!   (営業所, `sort_order`, 始まり) の順。シフト 1 件 = `{"id", "office_id", "group_id", "name", "start", "end", "sort_order"}` (時刻は `"HH:MM"`)
 //! - `POST /tenko/manager-shift-groups` — 本文 `{"office_id", "name", "sort_order"?}` → 201 でグループ 1 件 (`sort_order` の既定は 0)
@@ -199,8 +201,11 @@ macro_rules! group_cols {
 }
 
 pub mod sql {
-    pub const OFFICES: &str =
-        "SELECT id, name, company_name FROM alc_api.tenko_offices WHERE tenant_id = $1 ORDER BY name, id";
+    /// 営業所 (`company_name` = 結び付けた事業者の名前、事業者が無ければ営業所の旧 `company_name`)。営業所名 → 事業者名 → id の順
+    pub const OFFICES: &str = "SELECT o.id, o.name, COALESCE(c.name, o.company_name) \
+         FROM alc_api.tenko_offices o LEFT JOIN alc_api.tenko_companies c \
+         ON c.tenant_id = o.tenant_id AND c.id = o.company_id \
+         WHERE o.tenant_id = $1 ORDER BY o.name, COALESCE(c.name, o.company_name), o.id";
     pub const SHIFTS: &str = concat!(
         "SELECT ",
         shift_cols!(),

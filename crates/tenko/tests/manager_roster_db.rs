@@ -74,6 +74,19 @@ async fn make_grouped(
     got.json()["id"].as_str().unwrap().parse().unwrap()
 }
 
+/// その事業者を 1 件作る
+async fn company(tenant: Uuid, name: &str) -> Uuid {
+    admin()
+        .await
+        .query_one(
+            "INSERT INTO alc_api.tenko_companies (tenant_id, name) VALUES ($1, $2) RETURNING id",
+            &[&tenant, &name],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
 /// 論理削除されたか
 async fn deleted_at(id: Uuid, table: &str) -> bool {
     admin()
@@ -121,6 +134,19 @@ async fn shifts_are_created_updated_and_deleted() {
         .execute(
             "UPDATE alc_api.tenko_offices SET company_name = '架空 グループ' WHERE id = $1",
             &[&west],
+        )
+        .await
+        .unwrap();
+    // 事業者に結び付いた営業所は事業者の名前 (旧 company_name より先)。同じ営業所名は事業者名の順
+    let (co1, co2) = (company(t, "架空 社 1").await, company(t, "架空 社 2").await);
+    let hq2 = office(t, "架空 3 本社", Some(co2)).await;
+    let hq1 = office(t, "架空 3 本社", Some(co1)).await;
+    let north = office(t, "架空 4 北", Some(co1)).await;
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.tenko_offices SET company_name = '架空 旧の名' WHERE id = $1",
+            &[&north],
         )
         .await
         .unwrap();
@@ -197,6 +223,9 @@ async fn shifts_are_created_updated_and_deleted() {
         json!([
             { "id": west, "name": "架空 1 西", "company_name": "架空 グループ" },
             { "id": east, "name": "架空 2 東", "company_name": null },
+            { "id": hq1, "name": "架空 3 本社", "company_name": "架空 社 1" },
+            { "id": hq2, "name": "架空 3 本社", "company_name": "架空 社 2" },
+            { "id": north, "name": "架空 4 北", "company_name": "架空 社 1" },
         ])
     );
     let mut expect: Vec<(Uuid, Uuid)> =
