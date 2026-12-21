@@ -3,21 +3,36 @@
 //! 点呼者に入れる (Refs ippoan/alc-app#1196)。
 //! **どの口も運行管理者席の鍵・admin・ログインした運行管理者だけ** (ほかは 403。[`crate::phone_calls::guard`]。席の PC で編集する)。
 //!
-//! - `GET /tenko/manager-shifts` — `{"offices": [{"id", "name", "company_name"}], "shifts": [シフト]}`。営業所は全部を名称の順
-//!   (`GET /tenko/offices` は admin だけなので、営業所を選べるように最小の欄だけ返す)。シフトは消したものを除く全営業所ぶんを
-//!   (営業所, `sort_order`, 始まり) の順。シフト 1 件 = `{"id", "office_id", "name", "start", "end", "sort_order"}` (時刻は `"HH:MM"`)
-//! - `POST /tenko/manager-shifts` — 本文 `{"office_id", "name", "start", "end", "sort_order"?}` → 201 でシフト 1 件 (`sort_order` の既定は 0)
+//! シフトは営業所ごとの**グループ** (alc-migrations 290 の `manager_shift_groups`。「平日 = A〜D」「土日 = E・F」など) に入れられる
+//! (`group_id`。null = グループなし)。日ごとのグループを覚える表は無く、その日の勤務割の行が指すシフトのグループがその日のグループ
+//! (`PUT /tenko/manager-roster` に `group_id` を送ると、その日のほかのグループの行を消すので 1 日 1 グループに収まる)。
+//!
+//! - `GET /tenko/manager-shifts` — `{"offices": [{"id", "name", "company_name"}], "groups": [グループ], "shifts": [シフト]}`。営業所は全部を名称の順
+//!   (`GET /tenko/offices` は admin だけなので、営業所を選べるように最小の欄だけ返す)。グループは消したものを除く全営業所ぶんを
+//!   (営業所, `sort_order`, 名前) の順。グループ 1 件 = `{"id", "office_id", "name", "sort_order"}`。シフトは消したものを除く全営業所ぶんを
+//!   (営業所, `sort_order`, 始まり) の順。シフト 1 件 = `{"id", "office_id", "group_id", "name", "start", "end", "sort_order"}` (時刻は `"HH:MM"`)
+//! - `POST /tenko/manager-shift-groups` — 本文 `{"office_id", "name", "sort_order"?}` → 201 でグループ 1 件 (`sort_order` の既定は 0)
+//! - `PUT /tenko/manager-shift-groups/{id}` — 本文 `{"name", "sort_order"?}` → 200 でグループ 1 件。営業所は変えない。
+//!   `sort_order` を送らなければ今のまま。無い・消したグループは 404
+//! - `DELETE /tenko/manager-shift-groups/{id}` — 204 (論理削除。**そのグループの今のシフトも同じ transaction で論理削除**。
+//!   入っている勤務割は残す)。無い・消したグループは 404
+//! - `POST /tenko/manager-shifts` — 本文 `{"office_id", "group_id"?, "name", "start", "end", "sort_order"?}` → 201 でシフト 1 件
+//!   (`sort_order` の既定は 0、`group_id` の既定は null = グループなし)
 //! - `PUT /tenko/manager-shifts/{id}` — 同じ本文 → 200 でシフト 1 件。営業所は変えない (本文の `office_id` は見ない)。
-//!   `sort_order` を送らなければ今のまま。無い・消したシフトは 404
+//!   `group_id` は送った値 (送らなければ null) に替える。`sort_order` を送らなければ今のまま。無い・消したシフトは 404
 //! - `DELETE /tenko/manager-shifts/{id}` — 204 (論理削除 = `deleted_at`。入っている勤務割は残す)。無い・消したシフトは 404
 //! - `GET /tenko/manager-roster?office_id=&from=YYYY-MM-DD&to=YYYY-MM-DD` (from ≦ to、62 日まで) —
-//!   `{"shifts": [シフト + "deleted"], "entries": [{"date", "shift_id", "employee_id", "name", "short_name"}]}`。シフトはその営業所の今のものと、
+//!   `{"groups": [グループ + "deleted"], "shifts": [シフト + "deleted"], "entries": [{"date", "shift_id", "employee_id", "name", "short_name"}]}`。
+//!   グループはその営業所の今のものと、期間の勤務割のシフトが指す消したもの ((`sort_order`, 名前) の順)。シフトはその営業所の今のものと、
 //!   期間の勤務割が指す消したもの。`name` は社員の氏名、`short_name` は運行管理者の略称 (無ければ null)。entries は (日, シフトの順) の順
-//! - `PUT /tenko/manager-roster` — 本文 `{"office_id", "dates": ["YYYY-MM-DD", …] (1〜62 件), "entries": [{"shift_id", "employee_id" | null}] (1〜20 件)}`
-//!   → 204。日 × 組を 1 つの transaction で入れる (`employee_id` が null の組は消す)。「前の日を写す」「まとめて入れる」は画面がこの口で行う
+//! - `PUT /tenko/manager-roster` — 本文 `{"office_id", "group_id"?, "dates": ["YYYY-MM-DD", …] (1〜62 件), "entries": [{"shift_id", "employee_id" | null}] (1〜20 件)}`
+//!   → 204。日 × 組を 1 つの transaction で入れる (`employee_id` が null の組は消す)。「前の日を写す」「まとめて入れる」は画面がこの口で行う。
+//!   `group_id` は**送らなければ今のまま** (グループの整理をしない)。送ったとき (null = グループなし) は、entries のシフトが全部そのグループの
+//!   ものであることを検め、`dates` の各日の**ほかのグループ (消したシフトも含む) の勤務割を消してから**入れる
 //!
-//! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_text` (シフトの名前 1〜20 文字)・`invalid_time` (`HH:MM` でない)・
-//! `invalid_office` (同じテナントの営業所でない)・`invalid_shift` (その営業所の今のシフトでない。同じシフトが 2 つ)・
+//! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_text` (シフト・グループの名前 1〜20 文字)・`invalid_time` (`HH:MM` でない)・
+//! `invalid_office` (同じテナントの営業所でない)・`invalid_group` (その営業所の今のグループでない)・
+//! `invalid_shift` (その営業所の今のシフトでない。同じシフトが 2 つ。送った `group_id` のシフトでない)・
 //! `invalid_employee` (在籍の運行管理者でない。[`crate::manager_short_names`] と同じ条件)・`invalid_date`・`too_many` (件数・日数の上限)。
 //! dev の軸は持たない (略称と同じ)。ログ・エラー応答は固定の語だけ。
 
@@ -27,10 +42,10 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use chrono::{NaiveDate, NaiveTime};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Error, Row};
@@ -47,6 +62,8 @@ pub const MAX_ENTRIES: usize = 20;
 #[derive(Debug, Deserialize)]
 pub struct ShiftInput {
     pub office_id: Option<Uuid>,
+    #[serde(default)]
+    pub group_id: Option<Uuid>,
     pub name: String,
     pub start: String,
     pub end: String,
@@ -62,10 +79,37 @@ pub struct Office {
 
 impl TxOutput for Office {}
 
+#[derive(Debug, Deserialize)]
+pub struct GroupInput {
+    pub office_id: Option<Uuid>,
+    pub name: String,
+    pub sort_order: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Group {
+    pub id: Uuid,
+    pub office_id: Uuid,
+    pub name: String,
+    pub sort_order: i32,
+}
+
+impl TxOutput for Group {}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RosterGroup {
+    #[serde(flatten)]
+    pub group: Group,
+    pub deleted: bool,
+}
+
+impl TxOutput for RosterGroup {}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Shift {
     pub id: Uuid,
     pub office_id: Uuid,
+    pub group_id: Option<Uuid>,
     pub name: String,
     pub start: String,
     pub end: String,
@@ -104,6 +148,9 @@ pub struct RosterFilter {
 #[derive(Debug, Deserialize)]
 pub struct RosterInput {
     pub office_id: Uuid,
+    /// 送らない = `None` (グループの整理をしない)、`null` = `Some(None)` (グループなし)、uuid = `Some(Some(グループ))`
+    #[serde(default, deserialize_with = "present")]
+    pub group_id: Option<Option<Uuid>>,
     pub dates: Vec<String>,
     pub entries: Vec<EntryInput>,
 }
@@ -114,16 +161,40 @@ pub struct EntryInput {
     pub employee_id: Option<Uuid>,
 }
 
+/// 来ていた欄を `Some` で包む (`null` も「来ていた」として `Some(None)` にする)。来ていなければ `#[serde(default)]` の `None`
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<Uuid>>, D::Error> {
+    Option::<Uuid>::deserialize(d).map(Some)
+}
+
 /// 書かなかった理由 (400 の語)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Refused(pub &'static str);
 
 impl TxOutput for Refused {}
 
+/// シフトを書いた結果
+#[derive(Debug, Clone, PartialEq)]
+pub enum Saved {
+    Done(Shift),
+    /// 作る: 営業所が無い。書き換える: シフトが無い・消した
+    Missing,
+    /// `invalid_group`
+    BadGroup,
+}
+
+impl TxOutput for Saved {}
+
 /// シフトの欄 (`s` の別名で) — id・営業所・名前・始まり・終わり・順
 macro_rules! shift_cols {
     () => {
-        "s.id, s.office_id, s.name, s.start_time, s.end_time, s.sort_order"
+        "s.id, s.office_id, s.name, s.start_time, s.end_time, s.sort_order, s.group_id"
+    };
+}
+
+/// グループの欄 (`g` の別名で) — id・営業所・名前・順
+macro_rules! group_cols {
+    () => {
+        "g.id, g.office_id, g.name, g.sort_order"
     };
 }
 
@@ -136,26 +207,67 @@ pub mod sql {
         " FROM alc_api.manager_shifts s WHERE s.tenant_id = $1 AND s.deleted_at IS NULL \
          ORDER BY s.office_id, s.sort_order, s.start_time, s.id"
     );
-    /// 営業所が同じテナントに無ければ行を返さない
+    pub const GROUPS: &str = concat!(
+        "SELECT ",
+        group_cols!(),
+        " FROM alc_api.manager_shift_groups g WHERE g.tenant_id = $1 AND g.deleted_at IS NULL \
+         ORDER BY g.office_id, g.sort_order, g.name, g.id"
+    );
+    /// シフトを作る営業所 ($2 が同じテナントの営業所なら、その id)
+    pub const OFFICE_OF_NEW: &str =
+        "SELECT id FROM alc_api.tenko_offices WHERE tenant_id = $1 AND id = $2";
+    /// 書き換えるシフトの営業所 (無い・消したシフトなら行なし)
+    pub const OFFICE_OF_SHIFT: &str = "SELECT office_id FROM alc_api.manager_shifts \
+         WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL";
+    /// $3 が null か、営業所 $2 の今のグループか
+    pub const GROUP_OK: &str =
+        "SELECT $3::uuid IS NULL OR EXISTS (SELECT 1 FROM alc_api.manager_shift_groups \
+         WHERE tenant_id = $1 AND office_id = $2 AND id = $3 AND deleted_at IS NULL)";
+    /// $2 = 営業所 (先に検めたもの)
     pub const CREATE: &str = concat!(
-        "WITH o AS (SELECT id FROM alc_api.tenko_offices WHERE tenant_id = $1 AND id = $2), \
-         s AS (INSERT INTO alc_api.manager_shifts (tenant_id, office_id, name, start_time, end_time, sort_order) \
-         SELECT $1, id, $3, $4, $5, COALESCE($6, 0) FROM o \
-         RETURNING id, office_id, name, start_time, end_time, sort_order) SELECT ",
-        shift_cols!(),
-        " FROM s"
+        "INSERT INTO alc_api.manager_shifts AS s (tenant_id, office_id, name, start_time, end_time, sort_order, group_id) \
+         VALUES ($1, $2, $3, $4, $5, COALESCE($6, 0), $7) RETURNING ",
+        shift_cols!()
     );
     pub const UPDATE: &str = concat!(
         "UPDATE alc_api.manager_shifts s SET name = $3, start_time = $4, end_time = $5, \
-         sort_order = COALESCE($6, s.sort_order), updated_at = now() \
+         sort_order = COALESCE($6, s.sort_order), group_id = $7, updated_at = now() \
          WHERE s.tenant_id = $1 AND s.id = $2 AND s.deleted_at IS NULL RETURNING ",
         shift_cols!()
     );
+    /// 営業所が同じテナントに無ければ行を返さない
+    pub const GROUP_CREATE: &str = concat!(
+        "INSERT INTO alc_api.manager_shift_groups AS g (tenant_id, office_id, name, sort_order) \
+         SELECT $1, id, $3, COALESCE($4, 0) FROM alc_api.tenko_offices WHERE tenant_id = $1 AND id = $2 RETURNING ",
+        group_cols!()
+    );
+    pub const GROUP_UPDATE: &str = concat!(
+        "UPDATE alc_api.manager_shift_groups g SET name = $3, sort_order = COALESCE($4, g.sort_order), \
+         updated_at = now() WHERE g.tenant_id = $1 AND g.id = $2 AND g.deleted_at IS NULL RETURNING ",
+        group_cols!()
+    );
+    /// グループと、その今のシフトを論理削除する。消したグループの数 (0 か 1) を返す
+    pub const GROUP_DELETE: &str = "WITH g AS (UPDATE alc_api.manager_shift_groups SET deleted_at = now(), updated_at = now() \
+         WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL RETURNING id), \
+         s AS (UPDATE alc_api.manager_shifts SET deleted_at = now(), updated_at = now() \
+         WHERE tenant_id = $1 AND group_id IN (SELECT id FROM g) AND deleted_at IS NULL) \
+         SELECT count(*) FROM g";
     pub const DELETE: &str =
         "UPDATE alc_api.manager_shifts SET deleted_at = now(), updated_at = now() \
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL";
     pub const OFFICE_EXISTS: &str =
         "SELECT EXISTS (SELECT 1 FROM alc_api.tenko_offices WHERE tenant_id = $1 AND id = $2)";
+    /// その営業所の今のグループと、期間 ($3〜$4) の勤務割のシフトが指す消したグループ
+    pub const ROSTER_GROUPS: &str = concat!(
+        "SELECT ",
+        group_cols!(),
+        ", g.deleted_at IS NOT NULL FROM alc_api.manager_shift_groups g \
+         WHERE g.tenant_id = $1 AND g.office_id = $2 AND (g.deleted_at IS NULL OR EXISTS ( \
+           SELECT 1 FROM alc_api.manager_duty_roster r \
+           JOIN alc_api.manager_shifts s ON s.tenant_id = r.tenant_id AND s.id = r.shift_id \
+           WHERE r.tenant_id = $1 AND s.group_id = g.id AND r.duty_date BETWEEN $3 AND $4)) \
+         ORDER BY g.sort_order, g.name, g.id"
+    );
     /// その営業所の今のシフトと、期間 ($3〜$4) の勤務割が指す消したシフト
     pub const ROSTER_SHIFTS: &str = concat!(
         "SELECT ",
@@ -173,9 +285,14 @@ pub mod sql {
          LEFT JOIN alc_api.manager_short_names n ON n.tenant_id = r.tenant_id AND n.employee_id = r.employee_id \
          WHERE r.tenant_id = $1 AND s.office_id = $2 AND r.duty_date BETWEEN $3 AND $4 \
          ORDER BY r.duty_date, s.sort_order, s.start_time, s.id";
-    /// $3 のうち、その営業所の今のシフトの数
+    /// $3 のうち、その営業所の今のシフトの数 ($4 が true なら、グループが $5 (null = グループなし) のものだけ)
     pub const CURRENT_SHIFTS: &str = "SELECT count(*) FROM alc_api.manager_shifts \
-         WHERE tenant_id = $1 AND office_id = $2 AND deleted_at IS NULL AND id = ANY ($3)";
+         WHERE tenant_id = $1 AND office_id = $2 AND deleted_at IS NULL AND id = ANY ($3) \
+         AND (NOT $4 OR group_id IS NOT DISTINCT FROM $5::uuid)";
+    /// $4 が true なら、営業所 $2 の日 $3 の勤務割のうち、グループが $5 (null = グループなし) でないシフト (消したものも) の行を消す
+    pub const CLEAR_OTHER_GROUPS: &str = "DELETE FROM alc_api.manager_duty_roster r USING alc_api.manager_shifts s \
+         WHERE $4 AND r.tenant_id = $1 AND s.tenant_id = $1 AND s.id = r.shift_id AND s.office_id = $2 \
+         AND r.duty_date = ANY ($3) AND s.group_id IS DISTINCT FROM $5::uuid";
     /// $2 のうち、在籍の運行管理者の数 ([`crate::manager_short_names`] と同じ条件)
     pub const MANAGERS: &str = concat!(
         "SELECT count(*) FROM alc_api.employees e WHERE e.tenant_id = $1 AND e.id = ANY ($2) AND ",
@@ -216,6 +333,16 @@ fn shift(r: &Row) -> Shift {
         start: hm(r.get(3)),
         end: hm(r.get(4)),
         sort_order: r.get(5),
+        group_id: r.get(6),
+    }
+}
+
+fn group(r: &Row) -> Group {
+    Group {
+        id: r.get(0),
+        office_id: r.get(1),
+        name: r.get(2),
+        sort_order: r.get(3),
     }
 }
 
@@ -226,12 +353,18 @@ pub struct ShiftFields {
     pub start: NaiveTime,
     pub end: NaiveTime,
     pub sort_order: Option<i32>,
+    pub group_id: Option<Uuid>,
+}
+
+/// シフト・グループの名前 (前後の空白を落として 1〜20 文字)
+fn check_name(name: String) -> Result<String, &'static str> {
+    tidy(Some(name))
+        .filter(|n| !too_long(n, 20))
+        .ok_or("invalid_text")
 }
 
 pub fn check_shift(input: ShiftInput) -> Result<(Option<Uuid>, ShiftFields), &'static str> {
-    let name = tidy(Some(input.name))
-        .filter(|n| !too_long(n, 20))
-        .ok_or("invalid_text")?;
+    let name = check_name(input.name)?;
     let (Some(start), Some(end)) = (parse_time(&input.start), parse_time(&input.end)) else {
         return Err("invalid_time");
     };
@@ -240,18 +373,25 @@ pub fn check_shift(input: ShiftInput) -> Result<(Option<Uuid>, ShiftFields), &'s
         start,
         end,
         sort_order: input.sort_order,
+        group_id: input.group_id,
     };
     Ok((input.office_id, fields))
+}
+
+/// 検めた後のグループの欄 (営業所, 名前, 順)
+pub fn check_group(input: GroupInput) -> Result<(Option<Uuid>, String, Option<i32>), &'static str> {
+    Ok((input.office_id, check_name(input.name)?, input.sort_order))
 }
 
 pub async fn list_shifts(
     pg: &mut PgClient,
     tenant_id: Uuid,
-) -> Result<(Vec<Office>, Vec<Shift>), Error> {
+) -> Result<(Vec<Office>, Vec<Group>, Vec<Shift>), Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let t = [(&tenant_id as _, Type::UUID)];
             let offices = tx.query_typed(sql::OFFICES, &t).await?;
+            let groups = tx.query_typed(sql::GROUPS, &t).await?;
             let shifts = tx.query_typed(sql::SHIFTS, &t).await?;
             let offices = offices
                 .iter()
@@ -261,25 +401,83 @@ pub async fn list_shifts(
                     company_name: r.get(2),
                 })
                 .collect();
-            Ok((offices, shifts.iter().map(shift).collect()))
+            let groups = groups.iter().map(group).collect();
+            Ok((offices, groups, shifts.iter().map(shift).collect()))
         })
     })
     .await
 }
 
-/// `id` が None なら `office_id` の営業所に作る (営業所が無ければ None)。Some なら書き換える (無い・消したなら None)
+/// 書く先。作る (営業所) か、書き換える (シフト・グループの id) か
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Target {
+    New(Uuid),
+    Existing(Uuid),
+}
+
+/// `New` は営業所に作る (営業所が無ければ Missing)。`Existing` は書き換える (無い・消したなら Missing)。
+/// グループはそのシフトの営業所の今のものだけ (でなければ BadGroup)
 pub async fn save_shift(
     pg: &mut PgClient,
     tenant_id: Uuid,
-    id: Option<Uuid>,
-    office_id: Option<Uuid>,
+    target: Target,
     f: ShiftFields,
-) -> Result<Option<Shift>, Error> {
+) -> Result<Saved, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            let (statement, key) = match id {
-                None => (sql::CREATE, office_id),
-                Some(id) => (sql::UPDATE, Some(id)),
+            let (find, statement, key) = match target {
+                Target::New(office) => (sql::OFFICE_OF_NEW, sql::CREATE, office),
+                Target::Existing(id) => (sql::OFFICE_OF_SHIFT, sql::UPDATE, id),
+            };
+            let t = (&tenant_id as _, Type::UUID);
+            let k = (&key as _, Type::UUID);
+            let Some(office) = tx.query_typed_opt(find, &[t.clone(), k.clone()]).await? else {
+                return Ok(Saved::Missing);
+            };
+            let office: Uuid = office.get(0);
+            let g = (&f.group_id as _, Type::UUID);
+            let ok = tx
+                .query_typed_one(
+                    sql::GROUP_OK,
+                    &[t.clone(), (&office, Type::UUID), g.clone()],
+                )
+                .await?;
+            if !ok.get::<_, bool>(0) {
+                return Ok(Saved::BadGroup);
+            }
+            let row = tx
+                .query_typed_one(
+                    statement,
+                    &[
+                        t,
+                        k,
+                        (&f.name, Type::TEXT),
+                        (&f.start, Type::TIME),
+                        (&f.end, Type::TIME),
+                        (&f.sort_order, Type::INT4),
+                        g,
+                    ],
+                )
+                .await?;
+            Ok(Saved::Done(shift(&row)))
+        })
+    })
+    .await
+}
+
+/// `New` は営業所に作る (営業所が無ければ None)。`Existing` は書き換える (無い・消したなら None)
+pub async fn save_group(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    target: Target,
+    name: String,
+    sort_order: Option<i32>,
+) -> Result<Option<Group>, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let (statement, key) = match target {
+                Target::New(office) => (sql::GROUP_CREATE, office),
+                Target::Existing(id) => (sql::GROUP_UPDATE, id),
             };
             let row = tx
                 .query_typed_opt(
@@ -287,14 +485,28 @@ pub async fn save_shift(
                     &[
                         (&tenant_id, Type::UUID),
                         (&key, Type::UUID),
-                        (&f.name, Type::TEXT),
-                        (&f.start, Type::TIME),
-                        (&f.end, Type::TIME),
-                        (&f.sort_order, Type::INT4),
+                        (&name, Type::TEXT),
+                        (&sort_order, Type::INT4),
                     ],
                 )
                 .await?;
-            Ok(row.as_ref().map(shift))
+            Ok(row.as_ref().map(group))
+        })
+    })
+    .await
+}
+
+/// グループとその今のシフトを消した (論理削除) なら true
+pub async fn delete_group(pg: &mut PgClient, tenant_id: Uuid, id: Uuid) -> Result<bool, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let n = tx
+                .query_typed_one(
+                    sql::GROUP_DELETE,
+                    &[(&tenant_id, Type::UUID), (&id, Type::UUID)],
+                )
+                .await?;
+            Ok(n.get::<_, i64>(0) == 1)
         })
     })
     .await
@@ -320,7 +532,7 @@ pub async fn roster(
     office_id: Uuid,
     from: NaiveDate,
     to: NaiveDate,
-) -> Result<Option<(Vec<RosterShift>, Vec<Entry>)>, Error> {
+) -> Result<Option<(Vec<RosterGroup>, Vec<RosterShift>, Vec<Entry>)>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let (t, o) = ((&tenant_id as _, Type::UUID), (&office_id as _, Type::UUID));
@@ -331,13 +543,21 @@ pub async fn roster(
                 return Ok(None);
             }
             let span = [t, o, (&from, Type::DATE), (&to, Type::DATE)];
+            let groups = tx.query_typed(sql::ROSTER_GROUPS, &span).await?;
             let shifts = tx.query_typed(sql::ROSTER_SHIFTS, &span).await?;
             let entries = tx.query_typed(sql::ROSTER_ENTRIES, &span).await?;
+            let groups = groups
+                .iter()
+                .map(|r| RosterGroup {
+                    group: group(r),
+                    deleted: r.get(4),
+                })
+                .collect();
             let shifts = shifts
                 .iter()
                 .map(|r| RosterShift {
                     shift: shift(r),
-                    deleted: r.get(6),
+                    deleted: r.get(7),
                 })
                 .collect();
             let entries = entries
@@ -350,7 +570,7 @@ pub async fn roster(
                     short_name: r.get(4),
                 })
                 .collect();
-            Ok(Some((shifts, entries)))
+            Ok(Some((groups, shifts, entries)))
         })
     })
     .await
@@ -360,6 +580,8 @@ pub async fn roster(
 #[derive(Debug, Clone)]
 pub struct RosterWrite {
     pub office_id: Uuid,
+    /// None = グループの整理をしない、Some(None) = グループなし、Some(Some(id)) = そのグループ
+    pub group_id: Option<Option<Uuid>>,
     pub dates: Vec<NaiveDate>,
     pub entries: Vec<(Uuid, Option<Uuid>)>,
 }
@@ -392,6 +614,7 @@ pub fn check_roster(input: RosterInput) -> Result<RosterWrite, &'static str> {
     }
     Ok(RosterWrite {
         office_id: input.office_id,
+        group_id: input.group_id,
         dates,
         entries,
     })
@@ -415,11 +638,26 @@ pub async fn write_roster(
             if !found.get::<_, bool>(0) {
                 return Ok(Some(Refused("invalid_office")));
             }
+            let tidy_groups = w.group_id.is_some();
+            let group = w.group_id.flatten();
+            let (flag, g) = ((&tidy_groups as _, Type::BOOL), (&group as _, Type::UUID));
+            let ok = tx
+                .query_typed_one(sql::GROUP_OK, &[t.clone(), o.clone(), g.clone()])
+                .await?;
+            if !ok.get::<_, bool>(0) {
+                return Ok(Some(Refused("invalid_group")));
+            }
             let shifts: Vec<Uuid> = w.entries.iter().map(|e| e.0).collect();
             let current = tx
                 .query_typed_one(
                     sql::CURRENT_SHIFTS,
-                    &[t.clone(), o, (&shifts, Type::UUID_ARRAY)],
+                    &[
+                        t.clone(),
+                        o.clone(),
+                        (&shifts, Type::UUID_ARRAY),
+                        flag.clone(),
+                        g.clone(),
+                    ],
                 )
                 .await?;
             if current.get::<_, i64>(0) != shifts.len() as i64 {
@@ -440,6 +678,11 @@ pub async fn write_roster(
             let fill_shifts: Vec<Uuid> = filled.iter().map(|e| e.0).collect();
             let fill_people: Vec<Uuid> = filled.iter().filter_map(|e| e.1).collect();
             let days = (&w.dates as _, Type::DATE_ARRAY);
+            tx.execute_typed(
+                sql::CLEAR_OTHER_GROUPS,
+                &[t.clone(), o, days.clone(), flag, g],
+            )
+            .await?;
             tx.execute_typed(
                 sql::CLEAR,
                 &[t.clone(), (&cleared, Type::UUID_ARRAY), days.clone()],
@@ -471,6 +714,11 @@ pub fn router() -> Router<AppState> {
             "/tenko/manager-shifts/{id}",
             put(update_handler).delete(delete_handler),
         )
+        .route("/tenko/manager-shift-groups", post(group_create_handler))
+        .route(
+            "/tenko/manager-shift-groups/{id}",
+            put(group_update_handler).delete(group_delete_handler),
+        )
         .route(
             "/tenko/manager-roster",
             get(roster_handler).put(write_handler),
@@ -497,8 +745,8 @@ async fn list_handler(
     guard(&state, tenant_id, &dev, &user).await?;
     let got = list_shifts(&mut *state.pg.lock().await, tenant_id).await;
     Ok(match got {
-        Ok((offices, shifts)) => {
-            Json(json!({ "offices": offices, "shifts": shifts })).into_response()
+        Ok((offices, groups, shifts)) => {
+            Json(json!({ "offices": offices, "groups": groups, "shifts": shifts })).into_response()
         }
         Err(e) => state.db_fail("manager shift list", &e).into_response(),
     })
@@ -517,14 +765,14 @@ async fn create_handler(
     let got = save_shift(
         &mut *state.pg.lock().await,
         tenant_id,
-        None,
-        Some(office_id),
+        Target::New(office_id),
         fields,
     )
     .await;
     match got {
-        Ok(Some(s)) => Ok((StatusCode::CREATED, Json(s)).into_response()),
-        Ok(None) => Err(bad("invalid_office")),
+        Ok(Saved::Done(s)) => Ok((StatusCode::CREATED, Json(s)).into_response()),
+        Ok(Saved::Missing) => Err(bad("invalid_office")),
+        Ok(Saved::BadGroup) => Err(bad("invalid_group")),
         Err(e) => Ok(state.db_fail("manager shift save", &e).into_response()),
     }
 }
@@ -543,14 +791,14 @@ async fn update_handler(
     let got = save_shift(
         &mut *state.pg.lock().await,
         tenant_id,
-        Some(id),
-        None,
+        Target::Existing(id),
         fields,
     )
     .await;
     match got {
-        Ok(Some(s)) => Ok(Json(s).into_response()),
-        Ok(None) => Err(not_found()),
+        Ok(Saved::Done(s)) => Ok(Json(s).into_response()),
+        Ok(Saved::Missing) => Err(not_found()),
+        Ok(Saved::BadGroup) => Err(bad("invalid_group")),
         Err(e) => Ok(state.db_fail("manager shift save", &e).into_response()),
     }
 }
@@ -569,6 +817,87 @@ async fn delete_handler(
         Ok(true) => Ok(StatusCode::NO_CONTENT.into_response()),
         Ok(false) => Err(not_found()),
         Err(e) => Ok(state.db_fail("manager shift delete", &e).into_response()),
+    }
+}
+
+type GroupBody = Result<Json<GroupInput>, JsonRejection>;
+
+fn group_body(input: GroupBody) -> Result<(Option<Uuid>, String, Option<i32>), Reject> {
+    let Json(input) = input.map_err(|_| bad("invalid_body"))?;
+    check_group(input).map_err(bad)
+}
+
+async fn group_create_handler(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Extension(dev): Extension<DeviceDevSlot>,
+    user: User,
+    input: GroupBody,
+) -> Result<Response, Reject> {
+    guard(&state, tenant_id, &dev, &user).await?;
+    let (office_id, name, sort_order) = group_body(input)?;
+    let office_id = office_id.ok_or(bad("invalid_office"))?;
+    let got = save_group(
+        &mut *state.pg.lock().await,
+        tenant_id,
+        Target::New(office_id),
+        name,
+        sort_order,
+    )
+    .await;
+    match got {
+        Ok(Some(g)) => Ok((StatusCode::CREATED, Json(g)).into_response()),
+        Ok(None) => Err(bad("invalid_office")),
+        Err(e) => Ok(state
+            .db_fail("manager shift group save", &e)
+            .into_response()),
+    }
+}
+
+async fn group_update_handler(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Extension(dev): Extension<DeviceDevSlot>,
+    user: User,
+    id: IdPath,
+    input: GroupBody,
+) -> Result<Response, Reject> {
+    guard(&state, tenant_id, &dev, &user).await?;
+    let id = path_id(id)?;
+    let (_, name, sort_order) = group_body(input)?;
+    let got = save_group(
+        &mut *state.pg.lock().await,
+        tenant_id,
+        Target::Existing(id),
+        name,
+        sort_order,
+    )
+    .await;
+    match got {
+        Ok(Some(g)) => Ok(Json(g).into_response()),
+        Ok(None) => Err(not_found()),
+        Err(e) => Ok(state
+            .db_fail("manager shift group save", &e)
+            .into_response()),
+    }
+}
+
+async fn group_delete_handler(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Extension(dev): Extension<DeviceDevSlot>,
+    user: User,
+    id: IdPath,
+) -> Result<Response, Reject> {
+    guard(&state, tenant_id, &dev, &user).await?;
+    let id = path_id(id)?;
+    let got = delete_group(&mut *state.pg.lock().await, tenant_id, id).await;
+    match got {
+        Ok(true) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Ok(false) => Err(not_found()),
+        Err(e) => Ok(state
+            .db_fail("manager shift group delete", &e)
+            .into_response()),
     }
 }
 
@@ -603,9 +932,10 @@ async fn roster_handler(
     let (office_id, from, to) = check_span(filter).map_err(bad)?;
     let got = roster(&mut *state.pg.lock().await, tenant_id, office_id, from, to).await;
     match got {
-        Ok(Some((shifts, entries))) => {
-            Ok(Json(json!({ "shifts": shifts, "entries": entries })).into_response())
-        }
+        Ok(Some((groups, shifts, entries))) => Ok(Json(
+            json!({ "groups": groups, "shifts": shifts, "entries": entries }),
+        )
+        .into_response()),
         Ok(None) => Err(bad("invalid_office")),
         Err(e) => Ok(state.db_fail("manager roster list", &e).into_response()),
     }

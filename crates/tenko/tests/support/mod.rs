@@ -68,6 +68,7 @@ pub const TABLES: &[&str] = &[
     "manager_short_names",
     "manager_shifts",
     "manager_duty_roster",
+    "manager_shift_groups",
     "tenko_measurement_marks",
     "car_inspection",
 ];
