@@ -90,7 +90,7 @@ async fn auto_calls_are_filled_in_and_never_overwritten() {
             "id": id, "source": "auto", "phone_mac": MAC, "caller_number": "0300000000",
             "caller_name": "架空 商店", "memo": "折り返す",
             "started_at": at(0), "answered_at": at(1), "ended_at": at(5), "dev": false,
-            "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "lineworks_match": null, "phone_contact_name": null, "position": null,
+            "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "lineworks_match": null, "phone_contact_name": null, "sheet_date": null, "position": null,
         })]
     );
 
@@ -169,7 +169,7 @@ async fn manual_calls_and_phone_names() {
         all[1],
         json!({
             "id": id, "source": "manual", "phone_mac": null, "caller_number": "+81-30-0000",
-            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false, "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "lineworks_match": null, "phone_contact_name": null, "position": null,
+            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false, "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "lineworks_match": null, "phone_contact_name": null, "sheet_date": null, "position": null,
         })
     );
     assert_eq!(calls(&app, t, "?limit=1").await.len(), 1);
@@ -456,6 +456,42 @@ async fn deleting_or_renumbering_drops_the_contact_name() {
 }
 
 #[tokio::test]
+async fn sheet_dates_are_set_kept_and_cleared() {
+    let app = app().await;
+    let t = tenant().await;
+    let got = send(
+        &app,
+        t,
+        "POST",
+        CALLS,
+        Some(json!({ "started_at": at(10) })),
+    )
+    .await;
+    assert_eq!(got.status, 201);
+    let uri = format!("{CALLS}/{}", got.json()["id"].as_str().unwrap());
+    // 載せる日付を付ける → 送らなければ今のまま → "" で外す (着信の日に戻す)
+    for (body, want) in [
+        (
+            json!({ "started_at": at(10), "tenko_kinds": ["post"], "sheet_date": "2026-11-30" }),
+            json!("2026-11-30"),
+        ),
+        (json!({ "started_at": at(10) }), json!("2026-11-30")),
+        (
+            json!({ "started_at": at(10), "sheet_date": "" }),
+            json!(null),
+        ),
+    ] {
+        assert_eq!(send(&app, t, "PATCH", &uri, Some(body)).await.status, 204);
+        let row = calls(&app, t, "").await.remove(0);
+        assert_eq!(
+            (&row["sheet_date"], &row["tenko_kinds"]),
+            (&want, &json!(["post"]))
+        );
+    }
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
 async fn rejects_bad_input_and_other_roles() {
     let app = app().await;
     let t = tenant().await;
@@ -520,6 +556,14 @@ async fn rejects_bad_input_and_other_roles() {
         (
             json!({ "started_at": at(0), "tenko_kinds": ["pre", "x"] }),
             "invalid_tenko_kinds",
+        ),
+        (
+            json!({ "started_at": at(0), "sheet_date": "2026-02-30" }),
+            "invalid_sheet_date",
+        ),
+        (
+            json!({ "started_at": at(0), "sheet_date": "2026-2-3" }),
+            "invalid_sheet_date",
         ),
         (
             json!({ "started_at": at(2), "answered_at": at(1) }),

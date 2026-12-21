@@ -99,7 +99,7 @@ jobs:
           awk '/Running tests\/mail_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \
             | grep -Eq '^test result: ok\. 6 passed; 0 failed; 0 ignored'
           awk '/Running tests\/measurement_marks_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \
-            | grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored'
+            | grep -Eq '^test result: ok\. 6 passed; 0 failed; 0 ignored'
           awk '/Running tests\/office_short_names_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \
             | grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored'
           awk '/Running tests\/offices_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \
@@ -109,7 +109,7 @@ jobs:
           awk '/Running tests\/phone_book_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \
             | grep -Eq '^test result: ok\. 8 passed; 0 failed; 0 ignored'
           awk '/Running tests\/phone_calls_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \
-            | grep -Eq '^test result: ok\. 29 passed; 0 failed; 0 ignored'
+            | grep -Eq '^test result: ok\. 30 passed; 0 failed; 0 ignored'
           awk '/Running tests\/records_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \
             | grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored'
           awk '/Running tests\/schedules_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/tenko-test.txt" \
