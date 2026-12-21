@@ -114,6 +114,10 @@ path = "crates/tenko/src/seat_managers.rs"
 [[files]]
 path = "crates/tenko/src/phone_book.rs"
 
+# 運行管理者の略称 (tests/manager_short_names_db.rs)
+[[files]]
+path = "crates/tenko/src/manager_short_names.rs"
+
 # 営業所の略称 (tests/office_short_names_db.rs)
 [[files]]
 path = "crates/tenko/src/office_short_names.rs"
