@@ -5,11 +5,11 @@
 //! 測定そのものは画面が持ち、ここに残すのは印だけ。**どの口も運行管理者席の鍵・admin・ログインした運行管理者だけ** (ほかは 403。[`crate::phone_calls::guard`])。
 //!
 //! - `POST /tenko/measurement-marks/lookup` — 本文 `{"from", "to", "rows": [{"employee_code", "measured_at"}]}` (期間は 8 日まで、
-//!   rows は 500 件まで)。`{"marks": [{"source", "ref", "employee_code", "employee_name", "measured_at", "tenko_kinds", "sheet_date", "vehicle"}],
+//!   rows は 500 件まで)。`{"marks": [{"source", "ref", "employee_code", "employee_name", "measured_at", "tenko_kinds", "tenko_auto", "sheet_date", "vehicle"}],
 //!   "vehicles": [{"at", "vehicle_name"} | null]}`。`marks` は `from` 以上・`to` 未満に測った、印の付いた測定の全部 (時刻の順。旧検知機の PC に
 //!   つながらなくても分かる)。`vehicles` は rows と同じ順
 //! - `PUT /tenko/measurement-marks` — 1 つの測定の印を置き換える (204。空なら行を消す)。本文 `{"source", "ref", "employee_code",
-//!   "measured_at", "tenko_kinds", "sheet_date"?}`。`sheet_date` は点呼簿に載せる日付 (`YYYY-MM-DD`。alc-migrations 284)。
+//!   "measured_at", "tenko_kinds", "tenko_auto"?, "sheet_date"?}`。`tenko_auto` = true は画面が動態から自動で付けた印 (alc-migrations 293) で、**人が付けた印は変えない・消さない** (そのまま 204)。`sheet_date` は点呼簿に載せる日付 (`YYYY-MM-DD`。alc-migrations 284)。
 //!   `""` で外す (測った日に戻す)、送らなければ今のまま。返すときは載せる日付が無ければ null
 //!
 //! `ref` は測定を見分ける鍵: `session` は点呼の id、`legacy` は `<社員番号> <YYYY/MM/DD HH:MM:SS>` (日本時間。記録の文字のまま)。
@@ -76,6 +76,9 @@ pub struct MarkInput {
     pub employee_code: Option<String>,
     pub measured_at: DateTime<Utc>,
     pub tenko_kinds: Vec<String>,
+    /// 画面が自動で付けた印か (人が付けた印は変えない)
+    #[serde(default)]
+    pub tenko_auto: bool,
     /// 点呼簿に載せる日付 `YYYY-MM-DD` (None = 今のまま、`""` = 外す)
     #[serde(default)]
     pub sheet_date: Option<String>,
@@ -90,6 +93,8 @@ pub struct Mark {
     pub employee_name: Option<String>,
     pub measured_at: DateTime<Utc>,
     pub tenko_kinds: Vec<String>,
+    /// 画面が自動で付けた印か (false = 人が付けた)
+    pub tenko_auto: bool,
     /// 点呼簿に載せる日付 (`YYYY-MM-DD`)。None は測った日のまま
     pub sheet_date: Option<String>,
     pub vehicle: Option<Vehicle>,
@@ -113,7 +118,7 @@ pub mod sql {
     use crate::phone_calls::driver_matches;
 
     /// 印の付いた測定。名前は、点呼の記録なら点呼の社員、無ければ社員番号の社員
-    pub const MARKS: &str = "SELECT m.source, m.ref, m.employee_code, e.name, m.measured_at, m.tenko_kinds, m.sheet_date::text \
+    pub const MARKS: &str = "SELECT m.source, m.ref, m.employee_code, e.name, m.measured_at, m.tenko_kinds, m.sheet_date::text, m.tenko_auto \
          FROM alc_api.tenko_measurement_marks m \
          LEFT JOIN alc_api.tenko_sessions s ON s.tenant_id = m.tenant_id \
            AND s.id = CASE m.source WHEN 'session' THEN m.ref::uuid END \
@@ -135,16 +140,17 @@ pub mod sql {
         driver_matches!(),
         " ORDER BY w.n, abs(extract(epoch FROM l.data_date_time::timestamptz - w.at)), l.vehicle_cd"
     );
-    /// dev端末の印 ($7) は、本番の印を上書きしない
+    /// dev端末の印 ($7) は、本番の印を上書きしない。自動の印 ($9) は、人が付けた印を変えない
     pub const SAVE: &str = "INSERT INTO alc_api.tenko_measurement_marks AS m \
-         (tenant_id, source, ref, employee_code, measured_at, tenko_kinds, dev, sheet_date) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8::text, '')::date) ON CONFLICT (tenant_id, source, ref) \
+         (tenant_id, source, ref, employee_code, measured_at, tenko_kinds, dev, sheet_date, tenko_auto) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8::text, '')::date, $9) ON CONFLICT (tenant_id, source, ref) \
          DO UPDATE SET employee_code = EXCLUDED.employee_code, measured_at = EXCLUDED.measured_at, \
-           tenko_kinds = EXCLUDED.tenko_kinds, dev = EXCLUDED.dev, updated_at = now(), \
+           tenko_kinds = CASE WHEN EXCLUDED.tenko_auto AND NOT m.tenko_auto THEN m.tenko_kinds ELSE EXCLUDED.tenko_kinds END, \
+           tenko_auto = EXCLUDED.tenko_auto AND m.tenko_auto, dev = EXCLUDED.dev, updated_at = now(), \
            sheet_date = CASE WHEN $8::text IS NULL THEN m.sheet_date ELSE EXCLUDED.sheet_date END \
          WHERE m.dev OR NOT EXCLUDED.dev";
     pub const DELETE: &str = "DELETE FROM alc_api.tenko_measurement_marks \
-         WHERE tenant_id = $1 AND source = $2 AND ref = $3 AND dev = $4";
+         WHERE tenant_id = $1 AND source = $2 AND ref = $3 AND dev = $4 AND (tenko_auto OR NOT $5)";
 }
 
 pub async fn marks(
@@ -179,6 +185,7 @@ pub async fn marks(
                     measured_at: r.get(4),
                     tenko_kinds: r.get(5),
                     sheet_date: r.get(6),
+                    tenko_auto: r.get(7),
                     vehicle: None,
                 })
                 .collect())
@@ -283,9 +290,10 @@ pub async fn save(
             let tenant = (&tenant_id as _, Type::UUID);
             let (source, key) = ((&m.source as _, Type::TEXT), (&m.key as _, Type::TEXT));
             let dev = (&dev as _, Type::BOOL);
+            let auto = (&m.tenko_auto as _, Type::BOOL);
             if m.tenko_kinds.is_empty() {
                 // 無い印を消すのも成功とする
-                tx.execute_typed(sql::DELETE, &[tenant, source, key, dev])
+                tx.execute_typed(sql::DELETE, &[tenant, source, key, dev, auto])
                     .await?;
                 return Ok(true);
             }
@@ -301,6 +309,7 @@ pub async fn save(
                         (&m.tenko_kinds, Type::TEXT_ARRAY),
                         dev,
                         (&m.sheet_date, Type::TEXT),
+                        auto,
                     ],
                 )
                 .await?;

@@ -225,6 +225,62 @@ async fn tenko_kinds_are_set_by_patch_only_when_sent() {
     assert_eq!(left, 0);
 }
 
+#[tokio::test]
+async fn auto_kinds_never_touch_marks_made_by_a_person() {
+    let app = app().await;
+    let t = tenant().await;
+    let uri = format!("{CALLS}/{}", Uuid::new_v4());
+    let put = json!({ "phone_mac": "02:00:00:00:00:0a", "started_at": "2026-12-01T01:00:00Z" });
+    assert_eq!(send(&app, t, "PUT", &uri, Some(put)).await.status, 204);
+    for (sent, kinds, auto) in [
+        (
+            json!({ "tenko_kinds": ["mid"], "tenko_auto": true }),
+            json!(["mid"]),
+            true,
+        ),
+        (
+            json!({ "tenko_kinds": ["post"], "tenko_auto": true }),
+            json!(["post"]),
+            true,
+        ),
+        // 印を送らない書き直しは、自動のまま
+        (json!({ "memo": "用件" }), json!(["post"]), true),
+        (json!({ "tenko_auto": true }), json!([]), false),
+        (
+            json!({ "tenko_kinds": ["mid"], "tenko_auto": true }),
+            json!(["mid"]),
+            true,
+        ),
+        // 人が付けたら人の印になり、自動では変えない・外さない
+        (
+            json!({ "tenko_kinds": ["mid"], "memo": "用件" }),
+            json!(["mid"]),
+            false,
+        ),
+        (
+            json!({ "tenko_kinds": ["pre"], "tenko_auto": true }),
+            json!(["mid"]),
+            false,
+        ),
+        (
+            json!({ "tenko_kinds": [], "tenko_auto": true }),
+            json!(["mid"]),
+            false,
+        ),
+    ] {
+        let mut body = sent;
+        body["started_at"] = json!("2026-12-01T01:00:00Z");
+        assert_eq!(send(&app, t, "PATCH", &uri, Some(body)).await.status, 204);
+        let row = &calls(&app, t).await[0];
+        assert_eq!(
+            (&row["tenko_kinds"], &row["tenko_auto"]),
+            (&kinds, &json!(auto))
+        );
+    }
+    // 自動の印は、人が書いたメモを消さない
+    assert_eq!(calls(&app, t).await[0]["memo"], "用件");
+}
+
 /// 社員番号と営業所の付いた社員
 async fn coded_employee(t: Uuid, code: Option<&str>) -> Uuid {
     let id = employee(t, "架空 太郎").await;
