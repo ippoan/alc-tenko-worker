@@ -4,7 +4,7 @@
 //! 未登録の着信を、番号ごとに 1 行の 1 通にして、notify のグループ「着信の名前なし」([`crate::phone_calls::NOTICE_GROUP`]) の人へ
 //! LINE WORKS で送る。火〜金は前日の分、休みの後は休みの間の分と、その前の平日の分になる。
 //!
-//! - 未登録 = 点呼受付の着信履歴の「未登録」と同じ (番号が在り、社員でも電話帳でもない)。dev の行と消した行は除く
+//! - 未登録 = 点呼受付の着信履歴の「未登録」と同じ (番号が在り、社員でも電話帳でもない)。dev の行・消した行・画面で除外した行 (点呼の印 `skip`) は除く
 //! - 着信のたびの知らせ ([`crate::phone_calls`]) とは別に送る。そちらで知らせた着信も載せ、印 (`name_notified_at`) は見ず、付けない
 //! - 0 件・宛先の無いテナントには送らない。送れなくても送り直さない (ログだけ)
 
@@ -34,7 +34,7 @@ pub mod sql {
          FROM alc_api.phone_calls c \
          LEFT JOIN alc_api.phone_call_phones p ON p.tenant_id = c.tenant_id AND p.phone_mac = c.phone_mac \
          WHERE c.tenant_id = $1 AND c.started_at >= $2 AND c.started_at < $3 \
-           AND c.deleted_at IS NULL AND NOT c.dev \
+           AND c.deleted_at IS NULL AND NOT c.dev AND NOT 'skip' = ANY(c.tenko_kinds) \
            AND c.caller_number IS NOT NULL AND c.employee_id IS NULL \
            AND NOT EXISTS (SELECT 1 FROM alc_api.phone_book b WHERE b.tenant_id = c.tenant_id AND b.number = ",
         dial!("c.caller_number"),

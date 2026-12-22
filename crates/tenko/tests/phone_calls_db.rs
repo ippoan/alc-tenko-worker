@@ -1641,6 +1641,11 @@ async fn digest_lists_unregistered_calls_since_the_last_weekday() {
     let gone = post_call(&app, t, call("2026-12-19T05:00:00Z", Some("0399990004"))).await;
     let uri = format!("{CALLS}/{gone}");
     assert_eq!(send(&app, t, "DELETE", &uri, None).await.status, 204);
+    // 画面で除外した着信は載せない
+    let mut skip = call("2026-12-19T05:30:00Z", Some("0399990005"));
+    let uri = format!("{CALLS}/{}", post_call(&app, t, skip.clone()).await);
+    skip["tenko_kinds"] = json!(["skip"]);
+    assert_eq!(send(&app, t, "PATCH", &uri, Some(skip)).await.status, 204);
     *fake.answer.lock().unwrap() = owners(&[(A, "u-a")]);
     post_call(&app, t, call("2026-12-19T06:00:00Z", Some(A))).await;
 
