@@ -134,7 +134,7 @@ async fn marks_are_replaced_and_listed_with_names() {
                at: &str,
                kinds: &[&str]| {
         json!({ "source": source, "ref": key, "employee_code": code, "employee_name": name,
-                "measured_at": at, "tenko_kinds": kinds, "sheet_date": null, "vehicle": null })
+                "measured_at": at, "tenko_kinds": kinds, "tenko_auto": false, "sheet_date": null, "vehicle": null })
     };
     let unknown = row(
         "legacy",
@@ -325,6 +325,31 @@ async fn vehicles_come_from_the_nearest_record_of_the_day() {
     assert_eq!(got["marks"][0]["vehicle"], early);
     assert_eq!(got["vehicles"], json!([car("2026-10-27T15:00:00Z", 4)]));
     assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn auto_marks_never_touch_marks_made_by_a_person() {
+    let app = app().await;
+    let t = tenant().await;
+    for (kinds, auto, want) in [
+        (&["pre"][..], true, json!([["pre"], true])),
+        (&["post"], true, json!([["post"], true])),
+        (&[], true, json!(null)),
+        (&["pre"], true, json!([["pre"], true])),
+        (&["pre"], false, json!([["pre"], false])),
+        (&["post"], true, json!([["pre"], false])),
+        (&[], true, json!([["pre"], false])),
+        (&[], false, json!(null)),
+    ] {
+        let mut body = legacy("12", "10/28 06:00:00", kinds);
+        body["tenko_auto"] = json!(auto);
+        mark(&app, t, body).await;
+        let got = marks(&app, t, SEAT).await;
+        let row = got
+            .get(0)
+            .map(|m| json!([m["tenko_kinds"], m["tenko_auto"]]));
+        assert_eq!(row.unwrap_or_default(), want);
+    }
 }
 
 #[tokio::test]

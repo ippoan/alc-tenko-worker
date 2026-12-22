@@ -5,7 +5,7 @@
 //!
 //! - `GET /tenko/phone-calls?from=&to=&limit=` — 鳴り始めの新しい順。`{"calls": [{"id", "source", "phone_mac",
 //!   "caller_number", "caller_name", "memo", "started_at", "answered_at", "ended_at", "dev",
-//!   "employee_id", "employee_name", "employee_code", "employee_department", "employee_office", "book_name", "tenko_kinds",
+//!   "employee_id", "employee_name", "employee_code", "employee_department", "employee_office", "book_name", "tenko_kinds", "tenko_auto",
 //!   "lineworks_match": "none" | "one" | "many" | null, "phone_contact_name", "sheet_date": "YYYY-MM-DD" | null,
 //!   "position": {"at", "address", "speed", "vehicle_name"} | null}],
 //!   "phones": [{"phone_mac", "name"}], "dtako_updated_at": デジタコの位置の記録の一番新しい時刻 | null}`。`from` 以上・`to` 未満 (RFC 3339)、`limit` は既定 200・上限 1000
@@ -16,7 +16,8 @@
 //!   "answered_at"?, "ended_at"?}`
 //! - `PATCH /tenko/phone-calls/{id}` — 書き直し。本文は POST と同じ形で全部の欄。**自動の行は名前とメモだけ**を書き換える
 //!   `"tenko_kinds"?` (何の点呼の電話か。`pre` = 始業・`mid` = 中間・`post` = 終業・`skip` = 点呼簿に登録しない の配列) は自動の行にも書け、送らなければ今のまま。
-//!   `"sheet_date"?` (点呼簿に載せる日付 `YYYY-MM-DD`。alc-migrations 284) も自動の行に書け、`""` で外す (着信の日に戻す)。送らなければ今のまま
+//!   `"tenko_auto": true` (画面が動態から自動で付けた印。alc-migrations 293) なら印だけを書き、ほかの欄は見ない。**人が付けた印は変えない** (そのまま 204)。
+//!   無ければ人の印として残す。`"sheet_date"?` (点呼簿に載せる日付 `YYYY-MM-DD`。alc-migrations 284) も自動の行に書け、`""` で外す (着信の日に戻す)。送らなければ今のまま
 //! - `GET /tenko/phone-calls/{id}/positions` — かけてきた社員の、鳴り始めの前後 60 分の車両の位置 (時刻の順)。`{"points": [{"at",
 //!   "latitude", "longitude", "address", "speed", "state", "vehicle_name"}]}`。着信が無い・消した = 404
 //! - `DELETE /tenko/phone-calls/{id}` — 1 件を消す (204)。番号・名前・メモは DB からも値ごと消し、「どの携帯にいつ」だけを
@@ -201,6 +202,9 @@ pub struct CallInput {
     pub ended_at: Option<DateTime<Utc>>,
     /// [`TENKO_KINDS`] の幾つか (PATCH だけが書く。None = 今のまま)
     pub tenko_kinds: Option<Vec<String>>,
+    /// `tenko_kinds` は画面が自動で付けた物か (PATCH だけが見る)
+    #[serde(default)]
+    pub tenko_auto: bool,
     /// 点呼簿に載せる日付 `YYYY-MM-DD` (PATCH だけが書く。None = 今のまま、`""` = 外す)
     pub sheet_date: Option<String>,
 }
@@ -260,6 +264,8 @@ pub struct Call {
     /// 電話帳の名前
     pub book_name: Option<String>,
     pub tenko_kinds: Vec<String>,
+    /// 印は画面が自動で付けた物か (false = 人が付けた)
+    pub tenko_auto: bool,
     /// 番号が LINE WORKS に在ったか (最後に引いた結果。`none`・`one`・`many`)。まだ引いていなければ None
     pub lineworks_match: Option<String>,
     /// 携帯の連絡先の名前 (携帯の履歴から。電話帳に登録するときの名前の初期値)
@@ -474,7 +480,7 @@ pub mod sql {
     pub const LIST: &str = concat!(
         "SELECT c.id, c.source, c.phone_mac, c.caller_number, c.caller_name, c.memo, \
          c.started_at, c.answered_at, c.ended_at, c.dev, c.employee_id, e.name, e.code, e.department, b.name, c.tenko_kinds, s.short_name, c.lineworks_match, c.phone_contact_name, \
-         c.sheet_date::text \
+         c.sheet_date::text, c.tenko_auto \
          FROM alc_api.phone_calls c \
          LEFT JOIN alc_api.employees e ON e.tenant_id = c.tenant_id AND e.id = c.employee_id ",
         short_name_join!(),
@@ -535,7 +541,7 @@ pub mod sql {
     pub const EDIT: &str =
         "WITH old AS (SELECT caller_number FROM alc_api.phone_calls WHERE tenant_id = $1 AND id = $2) \
          UPDATE alc_api.phone_calls SET caller_name = $3, memo = $4, updated_at = now(), \
-           tenko_kinds = COALESCE($10, tenko_kinds), \
+           tenko_kinds = COALESCE($10, tenko_kinds), tenko_auto = tenko_auto AND $10::text[] IS NULL, \
            sheet_date = CASE WHEN $11::text IS NULL THEN sheet_date ELSE NULLIF($11, '')::date END, \
            phone_mac = CASE source WHEN 'manual' THEN $5 ELSE phone_mac END, \
            caller_number = CASE source WHEN 'manual' THEN $6 ELSE caller_number END, \
@@ -553,10 +559,14 @@ pub mod sql {
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL \
          RETURNING caller_number IS NOT NULL \
            AND caller_number IS DISTINCT FROM (SELECT caller_number FROM old)";
+    /// 自動の印。印の無い行と、前に自動で付けた行だけを書き換える (空なら外す)
+    pub const SET_AUTO_KINDS: &str = "UPDATE alc_api.phone_calls \
+         SET tenko_kinds = $3, tenko_auto = cardinality($3) > 0, updated_at = now() \
+         WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL AND (tenko_auto OR tenko_kinds = '{}')";
     pub const DELETE: &str =
         "UPDATE alc_api.phone_calls SET deleted_at = now(), updated_at = now(), \
            caller_number = NULL, caller_name = NULL, memo = NULL, employee_id = NULL, \
-           tenko_kinds = '{}', lineworks_match = NULL, phone_contact_name = NULL \
+           tenko_kinds = '{}', tenko_auto = false, lineworks_match = NULL, phone_contact_name = NULL \
          WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL";
     /// 携帯の履歴のうち、記録の無い着信だけを足す
     pub const ADD_HISTORY: &str = "INSERT INTO alc_api.phone_calls \
@@ -681,6 +691,7 @@ pub async fn list(
                     lineworks_match: r.get(17),
                     phone_contact_name: r.get(18),
                     sheet_date: r.get(19),
+                    tenko_auto: r.get(20),
                     position: None,
                 })
                 .collect();
@@ -878,7 +889,7 @@ pub async fn insert_manual(
     .await
 }
 
-/// 書き直す。別の番号が入ったか (None = 行が無い)
+/// 書き直す。別の番号が入ったか (None = 行が無い)。自動の印 (`tenko_auto`) なら印だけを書き、書けなくても (人の印が在る・行が無い) 成功とする
 pub async fn edit(
     pg: &mut PgClient,
     tenant_id: Uuid,
@@ -887,6 +898,19 @@ pub async fn edit(
 ) -> Result<Option<bool>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
+            if c.tenko_auto {
+                let kinds = c.tenko_kinds.unwrap_or_default();
+                tx.execute_typed(
+                    sql::SET_AUTO_KINDS,
+                    &[
+                        (&tenant_id, Type::UUID),
+                        (&id, Type::UUID),
+                        (&kinds, Type::TEXT_ARRAY),
+                    ],
+                )
+                .await?;
+                return Ok(Some(false));
+            }
             let row = tx
                 .query_typed_opt(
                     sql::EDIT,
