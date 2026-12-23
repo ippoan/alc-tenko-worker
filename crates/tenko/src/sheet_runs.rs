@@ -1,16 +1,18 @@
-//! 点呼簿 (Excel) の振り分けの、日ごとの最後の実行の記録 (alc-migrations 295 の `tenko_sheet_runs`) と、13 時の知らせ
+//! 点呼簿 (Excel) の振り分けの、営業所ごと・日ごとの最後の実行の記録 (alc-migrations 296 の `tenko_sheet_office_runs`) と、13 時の知らせ
 //! (Refs ippoan/alc-app#1214)。**口は運行管理者席の鍵・admin・ログインした運行管理者だけ** (ほかは 403。[`crate::phone_calls::guard`])。
 //!
 //! - `GET /tenko/sheet-runs?from=&to=` — 点呼簿の日付 (`YYYY-MM-DD`) の `from` 以上・`to` 以下。
-//!   `{"runs": [{"sheet_date", "ran_at", "auto_count", "undecided_count"}]}` (日付の順)
-//! - `PUT /tenko/sheet-runs` — 本文 `{"sheet_date", "auto_count", "undecided_count"}` → 204。その日の行を今の時刻で上書きする。
-//!   dev 端末からは残さない (204)
+//!   `{"runs": [{"office_id", "sheet_date", "ran_at", "auto_count", "undecided_count", "unknown_count"}]}` (日付の順)
+//! - `PUT /tenko/sheet-runs` — 本文 `{"office_id", "sheet_date", "auto_count", "undecided_count", "unknown_count"}` → 204。その営業所の
+//!   その日の行を今の時刻で上書きする。営業所 (`tenko_offices`) が無ければ 404。dev 端末からは残さない (204)。
+//!   `unknown_count` は車両が分からず、どの営業所の表にも入らない件数
 //!
 //! **13 時の知らせ** ([`run`]。worker の Cron Trigger [`CRON`]、本番だけ): 過去 3 日 (3 日前が土日祝なら、休みの前の平日まで。
 //! 5 日まで。画面の帯と同じ) のうち、まだ振り分けていない日と「要確認」が残っている日を、着信の知らせと同じ人
 //! ([`crate::phone_calls::NOTICE_GROUP`]) へ LINE WORKS で 1 通にして送る。日曜と祝日は送らない (土曜は送る)。
 //! 「振り分けた」は、その日が終わった後に実行したとき (当日の実行だけでは、その後の電話が残る)。
-//! 記録が 1 つも無いテナント (点呼簿を使っていない) には送らず、使い始めた日より前は数えない。
+//! 本文は営業所ごとに分ける。[`IDLE_DAYS`] 日の間に 1 回も実行していない営業所は載せず (点呼簿を使っていない・やめた)、
+//! 使い始めた日より前は数えない。車両の分からない件数は、その日の一番新しい実行のものを最後に 1 つにまとめる。
 //!
 //! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_query`。
 
@@ -22,7 +24,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use chrono::{DateTime, Datelike, Days, NaiveDate, Utc, Weekday};
+use chrono::{DateTime, Datelike, Days, Duration, NaiveDate, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_postgres::types::Type;
@@ -30,12 +32,17 @@ use tokio_postgres::Error;
 use uuid::Uuid;
 
 use crate::jp_holiday::{holidays, is_weekday};
-use crate::phone_calls::{bad, guard, in_jst, notice_recipients, now, send_to_all, Reject, User};
+use crate::phone_calls::{
+    bad, guard, in_jst, notice_recipients, now, send_to_all, written, Reject, User,
+};
 use crate::phone_digest::{midnight, tenants, Tenant};
 use crate::AppState;
 
 /// 04:00 UTC = 13:00 日本時間 (wrangler.toml の `[triggers]`)。worker の `scheduled` はこの式で分ける
 pub const CRON: &str = "0 4 * * *";
+
+/// この日数の間に 1 回も実行していない営業所は、知らせに載せない
+pub const IDLE_DAYS: i64 = 7;
 
 #[derive(Debug, Deserialize)]
 pub struct Range {
@@ -45,32 +52,43 @@ pub struct Range {
 
 #[derive(Debug, Deserialize)]
 pub struct RunInput {
+    pub office_id: Uuid,
     pub sheet_date: NaiveDate,
     pub auto_count: u16,
     pub undecided_count: u16,
+    pub unknown_count: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Run {
+    pub office_id: Uuid,
     pub sheet_date: NaiveDate,
     pub ran_at: DateTime<Utc>,
     pub auto_count: i32,
     pub undecided_count: i32,
+    pub unknown_count: i32,
 }
 
 impl TxOutput for Run {}
 
 pub mod sql {
-    pub const LIST: &str = "SELECT sheet_date, ran_at, auto_count, undecided_count \
-         FROM alc_api.tenko_sheet_runs \
-         WHERE tenant_id = $1 AND sheet_date >= $2 AND sheet_date <= $3 ORDER BY sheet_date";
-    /// 使い始めた日 (記録が無ければ NULL)
-    pub const FIRST: &str =
-        "SELECT min(sheet_date) FROM alc_api.tenko_sheet_runs WHERE tenant_id = $1";
-    pub const SAVE: &str = "INSERT INTO alc_api.tenko_sheet_runs \
-         (tenant_id, sheet_date, ran_at, auto_count, undecided_count) VALUES ($1, $2, $3, $4, $5) \
-         ON CONFLICT (tenant_id, sheet_date) DO UPDATE SET ran_at = EXCLUDED.ran_at, \
-           auto_count = EXCLUDED.auto_count, undecided_count = EXCLUDED.undecided_count";
+    pub const LIST: &str = "SELECT office_id, sheet_date, ran_at, auto_count, undecided_count, unknown_count \
+         FROM alc_api.tenko_sheet_office_runs \
+         WHERE tenant_id = $1 AND sheet_date >= $2 AND sheet_date <= $3 ORDER BY sheet_date, office_id";
+    /// $2 の後に実行した営業所の、事業者の名前を付けた名前と、使い始めた日
+    pub const OFFICES: &str =
+        "SELECT o.id, concat_ws(' ', COALESCE(c.name, o.company_name), o.name), min(r.sheet_date) \
+         FROM alc_api.tenko_sheet_office_runs r \
+         JOIN alc_api.tenko_offices o ON o.tenant_id = r.tenant_id AND o.id = r.office_id \
+         LEFT JOIN alc_api.tenko_companies c ON c.tenant_id = o.tenant_id AND c.id = o.company_id \
+         WHERE r.tenant_id = $1 GROUP BY o.id, o.name, o.company_name, c.name \
+         HAVING max(r.ran_at) > $2 ORDER BY 2, 1";
+    pub const SAVE: &str = "INSERT INTO alc_api.tenko_sheet_office_runs \
+         (tenant_id, office_id, sheet_date, ran_at, auto_count, undecided_count, unknown_count) \
+         SELECT $1, id, $3, $4, $5, $6, $7 FROM alc_api.tenko_offices WHERE tenant_id = $1 AND id = $2 \
+         ON CONFLICT (tenant_id, office_id, sheet_date) DO UPDATE SET ran_at = EXCLUDED.ran_at, \
+           auto_count = EXCLUDED.auto_count, undecided_count = EXCLUDED.undecided_count, \
+           unknown_count = EXCLUDED.unknown_count";
 }
 
 pub async fn list(pg: &mut PgClient, tenant_id: Uuid, range: Range) -> Result<Vec<Run>, Error> {
@@ -89,10 +107,12 @@ pub async fn list(pg: &mut PgClient, tenant_id: Uuid, range: Range) -> Result<Ve
             Ok(rows
                 .iter()
                 .map(|r| Run {
-                    sheet_date: r.get(0),
-                    ran_at: r.get(1),
-                    auto_count: r.get(2),
-                    undecided_count: r.get(3),
+                    office_id: r.get(0),
+                    sheet_date: r.get(1),
+                    ran_at: r.get(2),
+                    auto_count: r.get(3),
+                    undecided_count: r.get(4),
+                    unknown_count: r.get(5),
                 })
                 .collect())
         })
@@ -100,17 +120,37 @@ pub async fn list(pg: &mut PgClient, tenant_id: Uuid, range: Range) -> Result<Ve
     .await
 }
 
-struct First(Option<NaiveDate>);
+/// 点呼簿を使っている営業所
+struct Office {
+    id: Uuid,
+    name: String,
+    /// 使い始めた日
+    first: NaiveDate,
+}
 
-impl TxOutput for First {}
+impl TxOutput for Office {}
 
-async fn first_run(pg: &mut PgClient, tenant_id: Uuid) -> Result<First, Error> {
+async fn offices(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    since: DateTime<Utc>,
+) -> Result<Vec<Office>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            let row = tx
-                .query_typed_one(sql::FIRST, &[(&tenant_id, Type::UUID)])
+            let rows = tx
+                .query_typed(
+                    sql::OFFICES,
+                    &[(&tenant_id, Type::UUID), (&since, Type::TIMESTAMPTZ)],
+                )
                 .await?;
-            Ok(First(row.get(0)))
+            Ok(rows
+                .iter()
+                .map(|r| Office {
+                    id: r.get(0),
+                    name: r.get(1),
+                    first: r.get(2),
+                })
+                .collect())
         })
     })
     .await
@@ -124,18 +164,18 @@ pub async fn save(
 ) -> Result<u64, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            let (auto, undecided) = (
-                i32::from(input.auto_count),
-                i32::from(input.undecided_count),
-            );
+            let [auto, undecided, unknown] =
+                [input.auto_count, input.undecided_count, input.unknown_count].map(i32::from);
             tx.execute_typed(
                 sql::SAVE,
                 &[
                     (&tenant_id, Type::UUID),
+                    (&input.office_id, Type::UUID),
                     (&input.sheet_date, Type::DATE),
                     (&at, Type::TIMESTAMPTZ),
                     (&auto, Type::INT4),
                     (&undecided, Type::INT4),
+                    (&unknown, Type::INT4),
                 ],
             )
             .await
@@ -177,10 +217,7 @@ async fn save_handler(
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let got = save(&mut *state.pg.lock().await, tenant_id, input, now(&state)).await;
-    Ok(match got {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => state.db_fail("sheet run save", &e).into_response(),
-    })
+    Ok(written(&state, "sheet run save", got))
 }
 
 /// 見る一番古い日: 3 日前。土日祝なら、休みの前の平日まで伸ばす (5 日まで)。alc-app の `TenkoSheetView` の `backlogStart` と同じ
@@ -189,25 +226,54 @@ fn oldest_day(today: NaiveDate) -> NaiveDate {
     (3..5).map(back).find(|d| is_weekday(*d)).unwrap_or(back(5))
 }
 
+/// その日が終わった後に実行したか
+fn is_done(run: &Run) -> bool {
+    run.ran_at >= midnight(run.sheet_date + Days::new(1))
+}
+
 /// 知らせの本文。知らせる事が無ければ None
-fn text_of(first: NaiveDate, today: NaiveDate, runs: &[Run]) -> Option<String> {
-    let lines: Vec<String> = first
-        .iter_days()
-        .take_while(|day| *day < today)
-        .filter_map(|day| {
-            let run = runs.iter().find(|r| r.sheet_date == day);
+fn text_of(
+    oldest: NaiveDate,
+    today: NaiveDate,
+    offices: &[Office],
+    runs: &[Run],
+) -> Option<String> {
+    let days = |from: NaiveDate| from.iter_days().take_while(move |day| *day < today);
+    let section = |name: &str, lines: Vec<String>| {
+        (!lines.is_empty()).then(|| format!("■ {name}\n{}", lines.join("\n")))
+    };
+    let of_office = |o: &Office| {
+        let line = |day: NaiveDate| {
             let label = day.format("%m/%d");
+            let run = runs
+                .iter()
+                .find(|r| r.office_id == o.id && r.sheet_date == day && is_done(r));
             match run {
-                Some(r) if r.ran_at >= midnight(day + Days::new(1)) => (r.undecided_count > 0)
+                Some(r) => (r.undecided_count > 0)
                     .then(|| format!("{label} 要確認 {} 件", r.undecided_count)),
-                _ => Some(format!("{label} まだ振り分けていません")),
+                None => Some(format!("{label} まだ振り分けていません")),
             }
-        })
-        .collect();
-    (!lines.is_empty()).then(|| {
+        };
+        section(
+            &o.name,
+            days(oldest.max(o.first)).filter_map(line).collect(),
+        )
+    };
+    let unknown = |day: NaiveDate| {
+        let done = runs.iter().filter(|r| r.sheet_date == day && is_done(r));
+        let last = done.max_by_key(|r| r.ran_at)?;
+        (last.unknown_count > 0)
+            .then(|| format!("{} 要確認 {} 件", day.format("%m/%d"), last.unknown_count))
+    };
+    let mut sections: Vec<String> = offices.iter().filter_map(of_office).collect();
+    sections.extend(section(
+        "車両の分からない電話",
+        days(oldest).filter_map(unknown).collect(),
+    ));
+    (!sections.is_empty()).then(|| {
         format!(
             "【点呼簿の振り分け】\n{}\n運行管理者の画面の「点呼簿 (Excel)」を開いて、振り分けてください",
-            lines.join("\n")
+            sections.join("\n")
         )
     })
 }
@@ -237,13 +303,13 @@ pub async fn run(state: &AppState) -> usize {
 
 /// 送る間は DB の lock も transaction も持たない
 async fn send(state: &AppState, tenant_id: Uuid, today: NaiveDate) -> Result<bool, Error> {
-    let First(Some(used)) = first_run(&mut *state.pg.lock().await, tenant_id).await? else {
-        return Ok(false);
-    };
-    let from = oldest_day(today).max(used);
+    let since = now(state) - Duration::days(IDLE_DAYS);
+    let offices = offices(&mut *state.pg.lock().await, tenant_id, since).await?;
+    let from = oldest_day(today);
     let range = Range { from, to: today };
-    let runs = list(&mut *state.pg.lock().await, tenant_id, range).await?;
-    let Some(text) = text_of(from, today, &runs) else {
+    let mut runs = list(&mut *state.pg.lock().await, tenant_id, range).await?;
+    runs.retain(|r| offices.iter().any(|o| o.id == r.office_id));
+    let Some(text) = text_of(from, today, &offices, &runs) else {
         return Ok(false);
     };
     let to = notice_recipients(&mut *state.pg.lock().await, tenant_id).await?;
