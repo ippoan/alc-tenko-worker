@@ -134,7 +134,7 @@ async fn marks_are_replaced_and_listed_with_names() {
                at: &str,
                kinds: &[&str]| {
         json!({ "source": source, "ref": key, "employee_code": code, "employee_name": name,
-                "measured_at": at, "tenko_kinds": kinds, "tenko_auto": false, "sheet_date": null, "vehicle": null })
+                "measured_at": at, "tenko_kinds": kinds, "tenko_auto": false, "sheet_date": null, "sheet_vehicle": null, "vehicle": null })
     };
     let unknown = row(
         "legacy",
@@ -246,6 +246,40 @@ async fn sheet_dates_are_set_kept_and_cleared() {
         marks(&app, t, SEAT).await[1]["sheet_date"],
         json!("2026-10-29")
     );
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn picked_vehicles_stay_without_marks() {
+    let app = app().await;
+    let t = tenant().await;
+    // (印, 自動, 車番) → 残る [印, 自動, 車番] (行が無ければ null)
+    for (kinds, auto, vehicle, want) in [
+        (&[][..], false, Some("3882"), json!([[], false, "3882"])),
+        // 車番だけの行には、自動の印を付けられ、外しても車番は残る
+        (&["pre"], true, None, json!([["pre"], true, "3882"])),
+        (&[], true, None, json!([[], false, "3882"])),
+        (&["pre"], false, None, json!([["pre"], false, "3882"])),
+        (&["post"], true, None, json!([["pre"], false, "3882"])),
+        (&["pre"], false, Some("56"), json!([["pre"], false, "56"])),
+        (&[], false, None, json!([[], false, "56"])),
+        (&["pre"], false, Some(""), json!([["pre"], false, null])),
+        (&["pre"], false, Some("56"), json!([["pre"], false, "56"])),
+        // 印も車番も外したら行ごと消える
+        (&[], false, Some(""), json!(null)),
+    ] {
+        let mut body = legacy("12", "10/28 06:00:00", kinds);
+        body["tenko_auto"] = json!(auto);
+        if let Some(v) = vehicle {
+            body["sheet_vehicle"] = json!(v);
+        }
+        mark(&app, t, body).await;
+        let got = marks(&app, t, SEAT).await;
+        let row = got
+            .get(0)
+            .map(|m| json!([m["tenko_kinds"], m["tenko_auto"], m["sheet_vehicle"]]));
+        assert_eq!(row.unwrap_or_default(), want);
+    }
     assert!(app.logs().is_empty());
 }
 
@@ -449,6 +483,10 @@ async fn bad_input_and_other_roles_are_rejected() {
         (
             with("sheet_date", json!("2026-02-30")),
             "invalid_sheet_date",
+        ),
+        (
+            with("sheet_vehicle", json!("長崎3882")),
+            "invalid_sheet_vehicle",
         ),
         (with("sheet_date", json!("2026-2-3")), "invalid_sheet_date"),
         (

@@ -6,7 +6,7 @@
 //! - `GET /tenko/phone-calls?from=&to=&limit=` — 鳴り始めの新しい順。`{"calls": [{"id", "source", "phone_mac",
 //!   "caller_number", "caller_name", "memo", "started_at", "answered_at", "ended_at", "dev",
 //!   "employee_id", "employee_name", "employee_code", "employee_department", "employee_office", "book_name", "tenko_kinds", "tenko_auto",
-//!   "lineworks_match": "none" | "one" | "many" | null, "phone_contact_name", "sheet_date": "YYYY-MM-DD" | null,
+//!   "lineworks_match": "none" | "one" | "many" | null, "phone_contact_name", "sheet_date": "YYYY-MM-DD" | null, "sheet_vehicle": "3882" | null,
 //!   "position": {"at", "address", "speed", "vehicle_name"} | null}],
 //!   "phones": [{"phone_mac", "name"}], "dtako_updated_at": デジタコの位置の記録の一番新しい時刻 | null}`。`from` 以上・`to` 未満 (RFC 3339)、`limit` は既定 200・上限 1000
 //! - `PUT /tenko/phone-calls/{id}` — 自動の行。id は画面が着信ごとに決め、鳴り始め・番号が分かった・出た・終わったのたびに
@@ -17,7 +17,8 @@
 //! - `PATCH /tenko/phone-calls/{id}` — 書き直し。本文は POST と同じ形で全部の欄。**自動の行は名前とメモだけ**を書き換える
 //!   `"tenko_kinds"?` (何の点呼の電話か。`pre` = 始業・`mid` = 中間・`post` = 終業・`skip` = 点呼簿に登録しない の配列) は自動の行にも書け、送らなければ今のまま。
 //!   `"tenko_auto": true` (画面が動態から自動で付けた印。alc-migrations 293) なら印だけを書き、ほかの欄は見ない。**人が付けた印は変えない** (そのまま 204)。
-//!   無ければ人の印として残す。`"sheet_date"?` (点呼簿に載せる日付 `YYYY-MM-DD`。alc-migrations 284) も自動の行に書け、`""` で外す (着信の日に戻す)。送らなければ今のまま
+//!   無ければ人の印として残す。`"sheet_date"?` (点呼簿に載せる日付 `YYYY-MM-DD`。alc-migrations 284) も自動の行に書け、`""` で外す (着信の日に戻す)。送らなければ今のまま。
+//!   `"sheet_vehicle"?` (点呼簿で手で選んだ車番。数字 10 桁まで。alc-migrations 294) も同じ形 (`""` で外す)
 //! - `GET /tenko/phone-calls/{id}/positions` — かけてきた社員の、鳴り始めの前後 60 分の車両の位置 (時刻の順)。`{"points": [{"at",
 //!   "latitude", "longitude", "address", "speed", "state", "vehicle_name"}]}`。着信が無い・消した = 404
 //! - `DELETE /tenko/phone-calls/{id}` — 1 件を消す (204)。番号・名前・メモは DB からも値ごと消し、「どの携帯にいつ」だけを
@@ -59,7 +60,7 @@
 //! 人が名前を書いた番号・電話帳 ([`crate::phone_book`]) に在る番号・番号の無い着信・dev の行は知らせない。送れなくても、着信の記録と社員の結び付けの応答は変えない。
 //!
 //! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_query`・`invalid_limit`・`invalid_phone`・`invalid_number`・
-//! `invalid_text` (名前 100 文字・メモ 2000 文字まで)・`invalid_time` (鳴り始め ≦ 出た ≦ 終わり)・`invalid_tenko_kinds`・`invalid_sheet_date`。
+//! `invalid_text` (名前 100 文字・メモ 2000 文字まで)・`invalid_time` (鳴り始め ≦ 出た ≦ 終わり)・`invalid_tenko_kinds`・`invalid_sheet_date`・`invalid_sheet_vehicle`。
 //!
 //! dev端末 (`X-Device-Dev: 1`) の行は `dev = true` で残す。この表は dev の軸 (RLS) を持たない。
 //! 電話番号・名前・メモ・位置は個人情報なので、ログ・エラー応答は固定の語だけ。
@@ -207,6 +208,8 @@ pub struct CallInput {
     pub tenko_auto: bool,
     /// 点呼簿に載せる日付 `YYYY-MM-DD` (PATCH だけが書く。None = 今のまま、`""` = 外す)
     pub sheet_date: Option<String>,
+    /// 点呼簿で手で選んだ車番 (PATCH だけが書く。None = 今のまま、`""` = 外す)
+    pub sheet_vehicle: Option<String>,
 }
 
 /// 携帯の中の履歴 1 件
@@ -272,6 +275,8 @@ pub struct Call {
     pub phone_contact_name: Option<String>,
     /// 点呼簿に載せる日付 (`YYYY-MM-DD`)。None は着信の日のまま
     pub sheet_date: Option<String>,
+    /// 点呼簿で手で選んだ車番。None は運行・位置から決まる車のまま
+    pub sheet_vehicle: Option<String>,
     /// 鳴り始めに一番近い、車両の位置
     pub position: Option<Position>,
 }
@@ -432,11 +437,22 @@ pub(crate) fn check_sheet_date(date: Option<String>) -> Result<Option<String>, &
     }
 }
 
+/// 点呼簿で手で選んだ車番を検める。`""` (外す) と、数字 10 桁までを通す
+pub(crate) fn check_sheet_vehicle(key: Option<String>) -> Result<Option<String>, &'static str> {
+    match key {
+        Some(k) if k.len() > 10 || !k.bytes().all(|b| b.is_ascii_digit()) => {
+            Err("invalid_sheet_vehicle")
+        }
+        k => Ok(k),
+    }
+}
+
 /// 本文を整えて検める
 pub fn check(input: CallInput) -> Result<CallInput, &'static str> {
     let c = CallInput {
         tenko_kinds: input.tenko_kinds.as_deref().map(tidy_kinds).transpose()?,
         sheet_date: check_sheet_date(input.sheet_date)?,
+        sheet_vehicle: check_sheet_vehicle(input.sheet_vehicle)?,
         phone_mac: tidy(input.phone_mac),
         caller_number: tidy(input.caller_number),
         caller_name: tidy(input.caller_name),
@@ -480,7 +496,7 @@ pub mod sql {
     pub const LIST: &str = concat!(
         "SELECT c.id, c.source, c.phone_mac, c.caller_number, c.caller_name, c.memo, \
          c.started_at, c.answered_at, c.ended_at, c.dev, c.employee_id, e.name, e.code, e.department, b.name, c.tenko_kinds, s.short_name, c.lineworks_match, c.phone_contact_name, \
-         c.sheet_date::text, c.tenko_auto \
+         c.sheet_date::text, c.tenko_auto, c.sheet_vehicle \
          FROM alc_api.phone_calls c \
          LEFT JOIN alc_api.employees e ON e.tenant_id = c.tenant_id AND e.id = c.employee_id ",
         short_name_join!(),
@@ -543,6 +559,7 @@ pub mod sql {
          UPDATE alc_api.phone_calls SET caller_name = $3, memo = $4, updated_at = now(), \
            tenko_kinds = COALESCE($10, tenko_kinds), tenko_auto = tenko_auto AND $10::text[] IS NULL, \
            sheet_date = CASE WHEN $11::text IS NULL THEN sheet_date ELSE NULLIF($11, '')::date END, \
+           sheet_vehicle = CASE WHEN $12::text IS NULL THEN sheet_vehicle ELSE NULLIF($12, '') END, \
            phone_mac = CASE source WHEN 'manual' THEN $5 ELSE phone_mac END, \
            caller_number = CASE source WHEN 'manual' THEN $6 ELSE caller_number END, \
            employee_id = CASE WHEN source = 'manual' AND caller_number IS DISTINCT FROM $6 \
@@ -692,6 +709,7 @@ pub async fn list(
                     phone_contact_name: r.get(18),
                     sheet_date: r.get(19),
                     tenko_auto: r.get(20),
+                    sheet_vehicle: r.get(21),
                     position: None,
                 })
                 .collect();
@@ -926,6 +944,7 @@ pub async fn edit(
                         (&c.ended_at, Type::TIMESTAMPTZ),
                         (&c.tenko_kinds, Type::TEXT_ARRAY),
                         (&c.sheet_date, Type::TEXT),
+                        (&c.sheet_vehicle, Type::TEXT),
                     ],
                 )
                 .await?;

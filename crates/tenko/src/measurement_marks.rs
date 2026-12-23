@@ -5,11 +5,11 @@
 //! 測定そのものは画面が持ち、ここに残すのは印だけ。**どの口も運行管理者席の鍵・admin・ログインした運行管理者だけ** (ほかは 403。[`crate::phone_calls::guard`])。
 //!
 //! - `POST /tenko/measurement-marks/lookup` — 本文 `{"from", "to", "rows": [{"employee_code", "measured_at"}]}` (期間は 8 日まで、
-//!   rows は 500 件まで)。`{"marks": [{"source", "ref", "employee_code", "employee_name", "measured_at", "tenko_kinds", "tenko_auto", "sheet_date", "vehicle"}],
+//!   rows は 500 件まで)。`{"marks": [{"source", "ref", "employee_code", "employee_name", "measured_at", "tenko_kinds", "tenko_auto", "sheet_date", "sheet_vehicle", "vehicle"}],
 //!   "vehicles": [{"at", "vehicle_name"} | null]}`。`marks` は `from` 以上・`to` 未満に測った、印の付いた測定の全部 (時刻の順。旧検知機の PC に
 //!   つながらなくても分かる)。`vehicles` は rows と同じ順
 //! - `PUT /tenko/measurement-marks` — 1 つの測定の印を置き換える (204。空なら行を消す)。本文 `{"source", "ref", "employee_code",
-//!   "measured_at", "tenko_kinds", "tenko_auto"?, "sheet_date"?}`。`tenko_auto` = true は画面が動態から自動で付けた印 (alc-migrations 293) で、**人が付けた印は変えない・消さない** (そのまま 204)。`sheet_date` は点呼簿に載せる日付 (`YYYY-MM-DD`。alc-migrations 284)。
+//!   "measured_at", "tenko_kinds", "tenko_auto"?, "sheet_date"?, "sheet_vehicle"?}`。`sheet_vehicle` は点呼簿で手で選んだ車番 (alc-migrations 294。`""` で外す。印が空でも、これが在れば行を残す)。`tenko_auto` = true は画面が動態から自動で付けた印 (alc-migrations 293) で、**人が付けた印は変えない・消さない** (そのまま 204)。`sheet_date` は点呼簿に載せる日付 (`YYYY-MM-DD`。alc-migrations 284)。
 //!   `""` で外す (測った日に戻す)、送らなければ今のまま。返すときは載せる日付が無ければ null
 //!
 //! `ref` は測定を見分ける鍵: `session` は点呼の id、`legacy` は `<社員番号> <YYYY/MM/DD HH:MM:SS>` (日本時間。記録の文字のまま)。
@@ -20,7 +20,7 @@
 //! 前後 15 分より広く見る)。保存せず、記録の在る 7 日以内だけ。引けなくても印は返す (車両は null)。
 //!
 //! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_time` (期間)・`invalid_limit`・`invalid_source`・`invalid_ref`・
-//! `invalid_text`・`invalid_tenko_kinds`・`invalid_sheet_date`。
+//! `invalid_text`・`invalid_tenko_kinds`・`invalid_sheet_date`・`invalid_sheet_vehicle`。
 //!
 //! dev端末 (`X-Device-Dev: 1`) の印は `dev = true` で残し、本番の応答に混ぜない (逆も)。同じ測定に本番の印が在れば、dev端末からは
 //! 変えられない (409 `conflict`)。社員番号・名前・車両は個人情報なので、ログ・エラー応答は固定の語だけ。
@@ -41,7 +41,8 @@ use tokio_postgres::Error;
 use uuid::Uuid;
 
 use crate::phone_calls::{
-    bad, check_sheet_date, day_window, guard, in_jst, now, tidy, tidy_kinds, too_long,
+    bad, check_sheet_date, check_sheet_vehicle, day_window, guard, in_jst, now, tidy, tidy_kinds,
+    too_long,
 };
 use crate::phone_calls::{Reject, User};
 use crate::{set_device_dev, AppState};
@@ -82,6 +83,9 @@ pub struct MarkInput {
     /// 点呼簿に載せる日付 `YYYY-MM-DD` (None = 今のまま、`""` = 外す)
     #[serde(default)]
     pub sheet_date: Option<String>,
+    /// 点呼簿で手で選んだ車番 (None = 今のまま、`""` = 外す)
+    #[serde(default)]
+    pub sheet_vehicle: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -97,6 +101,8 @@ pub struct Mark {
     pub tenko_auto: bool,
     /// 点呼簿に載せる日付 (`YYYY-MM-DD`)。None は測った日のまま
     pub sheet_date: Option<String>,
+    /// 点呼簿で手で選んだ車番
+    pub sheet_vehicle: Option<String>,
     pub vehicle: Option<Vehicle>,
 }
 
@@ -118,7 +124,7 @@ pub mod sql {
     use crate::phone_calls::driver_matches;
 
     /// 印の付いた測定。名前は、点呼の記録なら点呼の社員、無ければ社員番号の社員
-    pub const MARKS: &str = "SELECT m.source, m.ref, m.employee_code, e.name, m.measured_at, m.tenko_kinds, m.sheet_date::text, m.tenko_auto \
+    pub const MARKS: &str = "SELECT m.source, m.ref, m.employee_code, e.name, m.measured_at, m.tenko_kinds, m.sheet_date::text, m.tenko_auto, m.sheet_vehicle \
          FROM alc_api.tenko_measurement_marks m \
          LEFT JOIN alc_api.tenko_sessions s ON s.tenant_id = m.tenant_id \
            AND s.id = CASE m.source WHEN 'session' THEN m.ref::uuid END \
@@ -140,17 +146,25 @@ pub mod sql {
         driver_matches!(),
         " ORDER BY w.n, abs(extract(epoch FROM l.data_date_time::timestamptz - w.at)), l.vehicle_cd"
     );
-    /// dev端末の印 ($7) は、本番の印を上書きしない。自動の印 ($9) は、人が付けた印を変えない
+    /// dev端末の印 ($7) は、本番の印を上書きしない。自動の印 ($9) は、人が付けた印を変えない (印の無い行 = 車番だけの行には付ける)
     pub const SAVE: &str = "INSERT INTO alc_api.tenko_measurement_marks AS m \
-         (tenant_id, source, ref, employee_code, measured_at, tenko_kinds, dev, sheet_date, tenko_auto) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8::text, '')::date, $9) ON CONFLICT (tenant_id, source, ref) \
+         (tenant_id, source, ref, employee_code, measured_at, tenko_kinds, dev, sheet_date, tenko_auto, sheet_vehicle) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8::text, '')::date, $9, NULLIF($10::text, '')) ON CONFLICT (tenant_id, source, ref) \
          DO UPDATE SET employee_code = EXCLUDED.employee_code, measured_at = EXCLUDED.measured_at, \
-           tenko_kinds = CASE WHEN EXCLUDED.tenko_auto AND NOT m.tenko_auto THEN m.tenko_kinds ELSE EXCLUDED.tenko_kinds END, \
-           tenko_auto = EXCLUDED.tenko_auto AND m.tenko_auto, dev = EXCLUDED.dev, updated_at = now(), \
-           sheet_date = CASE WHEN $8::text IS NULL THEN m.sheet_date ELSE EXCLUDED.sheet_date END \
+           tenko_kinds = CASE WHEN EXCLUDED.tenko_auto AND NOT m.tenko_auto AND cardinality(m.tenko_kinds) > 0 THEN m.tenko_kinds ELSE EXCLUDED.tenko_kinds END, \
+           tenko_auto = EXCLUDED.tenko_auto AND (m.tenko_auto OR cardinality(m.tenko_kinds) = 0), dev = EXCLUDED.dev, updated_at = now(), \
+           sheet_date = CASE WHEN $8::text IS NULL THEN m.sheet_date ELSE EXCLUDED.sheet_date END, \
+           sheet_vehicle = CASE WHEN $10::text IS NULL THEN m.sheet_vehicle ELSE EXCLUDED.sheet_vehicle END \
          WHERE m.dev OR NOT EXCLUDED.dev";
+    /// 印だけを外す (手で選んだ車番の在る行)
+    pub const CLEAR: &str = "UPDATE alc_api.tenko_measurement_marks \
+         SET tenko_kinds = '{}', tenko_auto = false, updated_at = now() \
+         WHERE tenant_id = $1 AND source = $2 AND ref = $3 AND dev = $4 AND (tenko_auto OR NOT $5) \
+           AND sheet_vehicle IS NOT NULL";
+    /// 行ごと消す。手で選んだ車番の在る行は、それも外す ($6) ときだけ
     pub const DELETE: &str = "DELETE FROM alc_api.tenko_measurement_marks \
-         WHERE tenant_id = $1 AND source = $2 AND ref = $3 AND dev = $4 AND (tenko_auto OR NOT $5)";
+         WHERE tenant_id = $1 AND source = $2 AND ref = $3 AND dev = $4 AND (tenko_auto OR NOT $5) \
+           AND ($6 OR sheet_vehicle IS NULL)";
 }
 
 pub async fn marks(
@@ -186,6 +200,7 @@ pub async fn marks(
                     tenko_kinds: r.get(5),
                     sheet_date: r.get(6),
                     tenko_auto: r.get(7),
+                    sheet_vehicle: r.get(8),
                     vehicle: None,
                 })
                 .collect())
@@ -274,6 +289,7 @@ pub fn check(input: MarkInput) -> Result<MarkInput, &'static str> {
         employee_code,
         tenko_kinds: tidy_kinds(&input.tenko_kinds)?,
         sheet_date: check_sheet_date(input.sheet_date)?,
+        sheet_vehicle: check_sheet_vehicle(input.sheet_vehicle)?,
         ..input
     })
 }
@@ -291,10 +307,26 @@ pub async fn save(
             let (source, key) = ((&m.source as _, Type::TEXT), (&m.key as _, Type::TEXT));
             let dev = (&dev as _, Type::BOOL);
             let auto = (&m.tenko_auto as _, Type::BOOL);
-            if m.tenko_kinds.is_empty() {
+            // 車番を選ぶなら、印が無くても行を残す
+            let picks = m.sheet_vehicle.as_deref().is_some_and(|k| !k.is_empty());
+            if m.tenko_kinds.is_empty() && !picks {
+                let unpick = m.sheet_vehicle.is_some();
+                if !unpick {
+                    let row = [
+                        tenant.clone(),
+                        source.clone(),
+                        key.clone(),
+                        dev.clone(),
+                        auto.clone(),
+                    ];
+                    tx.execute_typed(sql::CLEAR, &row).await?;
+                }
                 // 無い印を消すのも成功とする
-                tx.execute_typed(sql::DELETE, &[tenant, source, key, dev, auto])
-                    .await?;
+                tx.execute_typed(
+                    sql::DELETE,
+                    &[tenant, source, key, dev, auto, (&unpick, Type::BOOL)],
+                )
+                .await?;
                 return Ok(true);
             }
             let n = tx
@@ -310,6 +342,7 @@ pub async fn save(
                         dev,
                         (&m.sheet_date, Type::TEXT),
                         auto,
+                        (&m.sheet_vehicle, Type::TEXT),
                     ],
                 )
                 .await?;
