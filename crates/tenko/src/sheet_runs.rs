@@ -264,11 +264,7 @@ mod tests {
             ((12, 21), (12, 18)), // 月 → 金
             ((9, 24), (9, 19)),   // 5 連休の後は 5 日前まで
         ] {
-            assert_eq!(
-                oldest_day(day(today.0, today.1)),
-                day(want.0, want.1),
-                "{today:?}"
-            );
+            assert_eq!(oldest_day(day(today.0, today.1)), day(want.0, want.1));
         }
     }
 }
