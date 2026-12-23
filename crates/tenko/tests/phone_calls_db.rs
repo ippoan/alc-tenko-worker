@@ -1739,6 +1739,154 @@ async fn digest_logs_db_failures_and_goes_on() {
     assert!(fake.take_sent().is_empty());
 }
 
+// ---- 点呼簿の振り分けの実行の記録と、13 時の知らせ ----
+
+const RUNS: &str = "/api/tenko/sheet-runs";
+
+/// `now` に、点呼簿の `day` を振り分けたと残す
+async fn ran(app: &App, fake: &Arc<FakeOwners>, t: Uuid, now: &str, day: &str, undecided: i32) {
+    let state = digest_state(app, fake, now);
+    let input = tenko::sheet_runs::RunInput {
+        sheet_date: day.parse().unwrap(),
+        auto_count: 3,
+        undecided_count: undecided.try_into().unwrap(),
+    };
+    let at = now.parse().unwrap();
+    tenko::sheet_runs::save(&mut *state.pg.lock().await, t, input, at)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sheet_runs_are_kept_per_day_and_missing_days_are_noticed() {
+    let (app, fake) = app_with_owners(owners(&[])).await;
+    let t = tenant().await;
+    let list = format!("{RUNS}?from=2026-12-18&to=2026-12-23");
+    let body = |auto: i32, undecided: i32| json!({ "sheet_date": "2026-12-20", "auto_count": auto, "undecided_count": undecided });
+    // dev 端末は残さない。2 回目は上書き
+    let got = call_with(&app, "PUT", RUNS, Some(t), DEV_SEAT, Some(body(9, 9))).await;
+    assert_eq!(got.status, 204);
+    assert_eq!(
+        send(&app, t, "GET", &list, None).await.json(),
+        json!({ "runs": [] })
+    );
+    for (auto, undecided) in [(1, 2), (5, 0)] {
+        let got = send(&app, t, "PUT", RUNS, Some(body(auto, undecided))).await;
+        assert_eq!(got.status, 204);
+        let runs = send(&app, t, "GET", &list, None).await.json();
+        assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
+        let run = &runs["runs"][0];
+        assert_eq!(
+            (
+                &run["sheet_date"],
+                &run["auto_count"],
+                &run["undecided_count"]
+            ),
+            (&json!("2026-12-20"), &json!(auto), &json!(undecided))
+        );
+        assert!(run["ran_at"].is_string());
+    }
+    // 別のテナントからは見えない。悪い本文・期間・役割
+    let other = tenant().await;
+    assert_eq!(
+        send(&app, other, "GET", &list, None).await.json(),
+        json!({ "runs": [] })
+    );
+    let got = send(&app, t, "PUT", RUNS, Some(json!({ "auto_count": 1 }))).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (400, json!({ "error": "invalid_body" }))
+    );
+    let got = send(&app, t, "GET", RUNS, None).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (400, json!({ "error": "invalid_query" }))
+    );
+
+    // 2026-12-24 (木) 13:00。12/21 は翌日に実行して残り無し、12/22 は当日だけ、12/23 は残り 2 件
+    let t = tenant().await;
+    let group = notify_group(t, NOTICE_GROUP).await;
+    let boss = format!("u-{t}");
+    notice_member(t, group, &boss, true).await;
+    ran(&app, &fake, t, "2026-12-21T15:00:00Z", "2026-12-21", 0).await;
+    ran(&app, &fake, t, "2026-12-22T14:59:59Z", "2026-12-22", 0).await;
+    ran(&app, &fake, t, "2026-12-24T00:00:00Z", "2026-12-23", 2).await;
+    // 並んで走るほかのテストのテナントの分は見ない
+    let mine = |sent: Vec<(String, String)>| -> Vec<String> {
+        sent.into_iter()
+            .filter(|(to, _)| *to == boss)
+            .map(|(_, text)| text)
+            .collect()
+    };
+    let at = |now: &str| digest_state(&app, &fake, now);
+    assert!(tenko::sheet_runs::run(&at("2026-12-24T04:00:00Z")).await >= 1);
+    assert_eq!(
+        mine(fake.take_sent()),
+        [
+            "【点呼簿の振り分け】\n12/22 まだ振り分けていません\n12/23 要確認 2 件\n\
+          運行管理者の画面の「点呼簿 (Excel)」を開いて、振り分けてください"
+        ]
+    );
+    // 使い始めた日 (12/21) より前は数えない。残りが無ければ送らない
+    tenko::sheet_runs::run(&at("2026-12-22T04:00:00Z")).await;
+    assert!(mine(fake.take_sent()).is_empty());
+    // 日曜・祝日 (2027-01-01) は送らず、土曜は送る
+    for (now, n) in [
+        ("2026-12-27T04:00:00Z", 0),
+        ("2027-01-01T04:00:00Z", 0),
+        ("2026-12-26T04:00:00Z", 1),
+    ] {
+        tenko::sheet_runs::run(&at(now)).await;
+        assert_eq!(mine(fake.take_sent()).len(), n, "{now}");
+    }
+}
+
+#[tokio::test]
+async fn sheet_runs_log_db_failures_and_go_on() {
+    let (_, fake) = app_with_owners(owners(&[])).await;
+    let t = tenant().await;
+    let broken = build(broken_client().await);
+    let body = json!({ "sheet_date": "2026-12-20", "auto_count": 1, "undecided_count": 0 });
+    let list = format!("{RUNS}?from=2026-12-18&to=2026-12-23");
+    for (method, uri, body) in [("PUT", RUNS, Some(body)), ("GET", list.as_str(), None)] {
+        assert_eq!(send(&broken, t, method, uri, body).await.status, 500);
+    }
+    const NOON: &str = "2026-12-24T04:00:00Z";
+    assert_eq!(
+        tenko::sheet_runs::run(&digest_state(&broken, &fake, NOON)).await,
+        0
+    );
+    let logs = broken.logs();
+    for (log, stage) in logs
+        .iter()
+        .zip(["sheet run save", "sheet run list", "sheet run tenants"])
+    {
+        assert!(
+            log.starts_with(&format!("tenko: {stage} failed: db (")),
+            "{log}"
+        );
+    }
+    assert_eq!(logs.len(), 3);
+    // テナントの一覧だけ読めるロール: テナントごとの読みが失敗しても止まらない
+    const ROLE: &str = "tenko_test_tenants_only_runs";
+    function_only_client(ROLE, "list_it_tenko_pending_tenants()").await;
+    admin()
+        .await
+        .batch_execute(&format!("GRANT SELECT ON alc_api.tenants TO {ROLE}"))
+        .await
+        .unwrap();
+    let app = build(client_as(ROLE).await);
+    assert_eq!(
+        tenko::sheet_runs::run(&digest_state(&app, &fake, NOON)).await,
+        0
+    );
+    let logs = app.logs();
+    assert!(!logs.is_empty());
+    assert!(logs
+        .iter()
+        .all(|l| l.starts_with("tenko: sheet run notice failed: db (")));
+}
+
 // ---- 着信から、番号の持ち主と社員を結び付ける ----
 
 /// 結び付けに使う席 (運行管理者を登録した端末)

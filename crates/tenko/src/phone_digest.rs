@@ -42,11 +42,11 @@ pub mod sql {
     );
 }
 
-struct Tenant(Uuid);
+pub(crate) struct Tenant(pub(crate) Uuid);
 
 impl TxOutput for Tenant {}
 
-async fn tenants(pg: &mut PgClient) -> Result<Vec<Tenant>, Error> {
+pub(crate) async fn tenants(pg: &mut PgClient) -> Result<Vec<Tenant>, Error> {
     pg.tenant_tx(Uuid::nil(), |tx| {
         Box::pin(async move {
             let rows = tx.query_typed(sql::TENANTS, &[]).await?;
@@ -90,7 +90,7 @@ pub fn first_day(today: NaiveDate) -> Option<NaiveDate> {
 }
 
 /// 日本時間の `day` の 0 時
-fn midnight(day: NaiveDate) -> DateTime<Utc> {
+pub(crate) fn midnight(day: NaiveDate) -> DateTime<Utc> {
     day.and_time(NaiveTime::MIN).and_utc() - TimeDelta::hours(9)
 }
 
