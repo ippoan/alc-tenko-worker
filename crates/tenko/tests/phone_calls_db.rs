@@ -8,7 +8,8 @@ use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use support::{
     admin, app, assert_logs_clean, broken_client, build, build_with, call_with, client_as,
-    employee, function_only_client, notify_group, rt_client, tenant, App, Got, READ_ONLY_ROLE,
+    employee, function_only_client, notify_group, office, rt_client, tenant, App, Got,
+    READ_ONLY_ROLE,
 };
 use tenko::phone_calls::{
     notice_text, PhoneOwners, Unnamed, BY_PHONE_PATH, MESSAGES_PATH, NOTICE_GROUP,
@@ -1743,74 +1744,90 @@ async fn digest_logs_db_failures_and_goes_on() {
 
 const RUNS: &str = "/api/tenko/sheet-runs";
 
-/// `now` に、点呼簿の `day` を振り分けたと残す
-async fn ran(app: &App, fake: &Arc<FakeOwners>, t: Uuid, now: &str, day: &str, undecided: i32) {
-    let state = digest_state(app, fake, now);
+/// `now` に、営業所 `office` の点呼簿の `day` を振り分けたと残す
+async fn ran(app: &App, t: Uuid, office: Uuid, now: &str, day: &str, counts: (u16, u16)) {
     let input = tenko::sheet_runs::RunInput {
+        office_id: office,
         sheet_date: day.parse().unwrap(),
         auto_count: 3,
-        undecided_count: undecided.try_into().unwrap(),
+        undecided_count: counts.0,
+        unknown_count: counts.1,
     };
     let at = now.parse().unwrap();
-    tenko::sheet_runs::save(&mut *state.pg.lock().await, t, input, at)
-        .await
-        .unwrap();
+    let saved = tenko::sheet_runs::save(&mut *app.pg.lock().await, t, input, at).await;
+    assert_eq!(saved.unwrap(), 1);
 }
 
 #[tokio::test]
-async fn sheet_runs_are_kept_per_day_and_missing_days_are_noticed() {
-    let (app, fake) = app_with_owners(owners(&[])).await;
-    let t = tenant().await;
+async fn sheet_runs_are_kept_per_office_and_day() {
+    let (app, _) = app_with_owners(owners(&[])).await;
+    let (t, other) = (tenant().await, tenant().await);
+    let (a, b) = (office(t, "本社", None).await, office(t, "支店", None).await);
     let list = format!("{RUNS}?from=2026-12-18&to=2026-12-23");
-    let body = |auto: i32, undecided: i32| json!({ "sheet_date": "2026-12-20", "auto_count": auto, "undecided_count": undecided });
-    // dev 端末は残さない。2 回目は上書き
-    let got = call_with(&app, "PUT", RUNS, Some(t), DEV_SEAT, Some(body(9, 9))).await;
+    let body = |office: Uuid, auto: i32, undecided: i32| {
+        json!({ "office_id": office, "sheet_date": "2026-12-20", "auto_count": auto,
+                "undecided_count": undecided, "unknown_count": 1 })
+    };
+    // dev 端末は残さない
+    let got = call_with(&app, "PUT", RUNS, Some(t), DEV_SEAT, Some(body(a, 9, 9))).await;
     assert_eq!(got.status, 204);
-    assert_eq!(
-        send(&app, t, "GET", &list, None).await.json(),
-        json!({ "runs": [] })
-    );
-    for (auto, undecided) in [(1, 2), (5, 0)] {
-        let got = send(&app, t, "PUT", RUNS, Some(body(auto, undecided))).await;
+    let none = json!({ "runs": [] });
+    assert_eq!(send(&app, t, "GET", &list, None).await.json(), none);
+    // 2 回目は上書き。別の営業所の行は変えない
+    for (office, auto, undecided) in [(a, 1, 2), (b, 7, 4), (a, 5, 0)] {
+        let got = send(&app, t, "PUT", RUNS, Some(body(office, auto, undecided))).await;
         assert_eq!(got.status, 204);
-        let runs = send(&app, t, "GET", &list, None).await.json();
-        assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
-        let run = &runs["runs"][0];
-        assert_eq!(
-            (
-                &run["sheet_date"],
-                &run["auto_count"],
-                &run["undecided_count"]
-            ),
-            (&json!("2026-12-20"), &json!(auto), &json!(undecided))
-        );
-        assert!(run["ran_at"].is_string());
     }
-    // 別のテナントからは見えない。悪い本文・期間・役割
-    let other = tenant().await;
-    assert_eq!(
-        send(&app, other, "GET", &list, None).await.json(),
-        json!({ "runs": [] })
-    );
-    let got = send(&app, t, "PUT", RUNS, Some(json!({ "auto_count": 1 }))).await;
-    assert_eq!(
-        (got.status, got.json()),
-        (400, json!({ "error": "invalid_body" }))
-    );
-    let got = send(&app, t, "GET", RUNS, None).await;
-    assert_eq!(
-        (got.status, got.json()),
-        (400, json!({ "error": "invalid_query" }))
-    );
+    let runs = send(&app, t, "GET", &list, None).await.json();
+    let runs = runs["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    for (office, auto, undecided) in [(a, 5, 0), (b, 7, 4)] {
+        let run = runs.iter().find(|r| r["office_id"] == json!(office));
+        let mut run = run.unwrap().clone();
+        assert!(run["ran_at"].take().is_string());
+        let mut want = body(office, auto, undecided);
+        want["ran_at"] = json!(null);
+        assert_eq!(run, want);
+    }
+    // 別のテナントからは見えず、よその営業所には残せない。悪い本文・期間
+    assert_eq!(send(&app, other, "GET", &list, None).await.json(), none);
+    let got = send(&app, other, "PUT", RUNS, Some(body(a, 1, 1))).await;
+    assert_eq!(got.status, 404);
+    for (method, body, word) in [
+        ("PUT", Some(json!({ "auto_count": 1 })), "invalid_body"),
+        ("GET", None, "invalid_query"),
+    ] {
+        let got = send(&app, t, method, RUNS, body).await;
+        assert_eq!((got.status, got.json()), (400, json!({ "error": word })));
+    }
+    assert!(app.logs().is_empty());
+}
 
-    // 2026-12-24 (木) 13:00。12/21 は翌日に実行して残り無し、12/22 は当日だけ、12/23 は残り 2 件
+#[tokio::test]
+async fn missing_sheet_runs_are_noticed_at_one_oclock() {
+    let (app, fake) = app_with_owners(owners(&[])).await;
     let t = tenant().await;
     let group = notify_group(t, NOTICE_GROUP).await;
     let boss = format!("u-{t}");
     notice_member(t, group, &boss, true).await;
-    ran(&app, &fake, t, "2026-12-21T15:00:00Z", "2026-12-21", 0).await;
-    ran(&app, &fake, t, "2026-12-22T14:59:59Z", "2026-12-22", 0).await;
-    ran(&app, &fake, t, "2026-12-24T00:00:00Z", "2026-12-23", 2).await;
+    let (a, b, old) = (
+        office(t, "A 本社", None).await,
+        office(t, "B 本社", None).await,
+        office(t, "C 使っていない", None).await,
+    );
+    // 2026-12-24 (木) 13:00 に見るのは 12/21〜12/23
+    for (office, now, day, counts) in [
+        // A: 12/21 は翌日に実行して残り無し、12/22 は当日だけ、12/23 は残り 2 件
+        (a, "2026-12-21T15:00:00Z", "2026-12-21", (0, 0)),
+        (a, "2026-12-22T14:59:59Z", "2026-12-22", (0, 0)),
+        (a, "2026-12-24T00:00:00Z", "2026-12-23", (2, 5)),
+        // B は 12/23 から。車両の分からない件数は、一番新しい実行の物
+        (b, "2026-12-24T01:00:00Z", "2026-12-23", (0, 1)),
+        // 7 日より前に使うのをやめた営業所は載せない
+        (old, "2026-12-17T03:00:00Z", "2026-12-16", (9, 9)),
+    ] {
+        ran(&app, t, office, now, day, counts).await;
+    }
     // 並んで走るほかのテストのテナントの分は見ない
     let mine = |sent: Vec<(String, String)>| -> Vec<String> {
         sent.into_iter()
@@ -1823,13 +1840,11 @@ async fn sheet_runs_are_kept_per_day_and_missing_days_are_noticed() {
     assert_eq!(
         mine(fake.take_sent()),
         [
-            "【点呼簿の振り分け】\n12/22 まだ振り分けていません\n12/23 要確認 2 件\n\
+            "【点呼簿の振り分け】\n■ A 本社\n12/22 まだ振り分けていません\n12/23 要確認 2 件\n\
+          ■ 車両の分からない電話\n12/23 要確認 1 件\n\
           運行管理者の画面の「点呼簿 (Excel)」を開いて、振り分けてください"
         ]
     );
-    // 使い始めた日 (12/21) より前は数えない。残りが無ければ送らない
-    tenko::sheet_runs::run(&at("2026-12-22T04:00:00Z")).await;
-    assert!(mine(fake.take_sent()).is_empty());
     // 日曜・祝日 (2027-01-01) は送らず、土曜は送る
     for (now, n) in [
         ("2026-12-27T04:00:00Z", 0),
@@ -1839,6 +1854,11 @@ async fn sheet_runs_are_kept_per_day_and_missing_days_are_noticed() {
         tenko::sheet_runs::run(&at(now)).await;
         assert_eq!(mine(fake.take_sent()).len(), n, "{now}");
     }
+    // 残りが無ければ送らない
+    ran(&app, t, a, "2026-12-24T05:00:00Z", "2026-12-22", (0, 0)).await;
+    ran(&app, t, a, "2026-12-24T05:00:00Z", "2026-12-23", (0, 0)).await;
+    tenko::sheet_runs::run(&at("2026-12-24T04:00:00Z")).await;
+    assert!(mine(fake.take_sent()).is_empty());
 }
 
 #[tokio::test]
@@ -1846,7 +1866,7 @@ async fn sheet_runs_log_db_failures_and_go_on() {
     let (_, fake) = app_with_owners(owners(&[])).await;
     let t = tenant().await;
     let broken = build(broken_client().await);
-    let body = json!({ "sheet_date": "2026-12-20", "auto_count": 1, "undecided_count": 0 });
+    let body = json!({ "office_id": t, "sheet_date": "2026-12-20", "auto_count": 1, "undecided_count": 0, "unknown_count": 0 });
     let list = format!("{RUNS}?from=2026-12-18&to=2026-12-23");
     for (method, uri, body) in [("PUT", RUNS, Some(body)), ("GET", list.as_str(), None)] {
         assert_eq!(send(&broken, t, method, uri, body).await.status, 500);

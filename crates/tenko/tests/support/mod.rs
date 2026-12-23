@@ -71,7 +71,7 @@ pub const TABLES: &[&str] = &[
     "manager_duty_days",
     "manager_shift_groups",
     "tenko_measurement_marks",
-    "tenko_sheet_runs",
+    "tenko_sheet_office_runs",
     "car_inspection",
 ];
 
