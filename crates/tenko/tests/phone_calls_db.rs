@@ -90,7 +90,7 @@ async fn auto_calls_are_filled_in_and_never_overwritten() {
             "id": id, "source": "auto", "phone_mac": MAC, "caller_number": "0300000000",
             "caller_name": "架空 商店", "memo": "折り返す",
             "started_at": at(0), "answered_at": at(1), "ended_at": at(5), "dev": false,
-            "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "tenko_auto": false, "lineworks_match": null, "phone_contact_name": null, "sheet_date": null, "position": null,
+            "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "tenko_auto": false, "lineworks_match": null, "phone_contact_name": null, "sheet_date": null, "sheet_vehicle": null, "position": null,
         })]
     );
 
@@ -169,7 +169,7 @@ async fn manual_calls_and_phone_names() {
         all[1],
         json!({
             "id": id, "source": "manual", "phone_mac": null, "caller_number": "+81-30-0000",
-            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false, "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "tenko_auto": false, "lineworks_match": null, "phone_contact_name": null, "sheet_date": null, "position": null,
+            "caller_name": null, "memo": null, "started_at": at(10), "answered_at": null, "ended_at": null, "dev": false, "employee_id": null, "employee_name": null, "employee_code": null, "employee_department": null, "employee_office": null, "book_name": null, "tenko_kinds": [], "tenko_auto": false, "lineworks_match": null, "phone_contact_name": null, "sheet_date": null, "sheet_vehicle": null, "position": null,
         })
     );
     assert_eq!(calls(&app, t, "?limit=1").await.len(), 1);
@@ -488,6 +488,17 @@ async fn sheet_dates_are_set_kept_and_cleared() {
             (&want, &json!(["post"]))
         );
     }
+    // 手で選んだ車番も同じ形
+    for (body, want) in [
+        (json!({ "sheet_vehicle": "3882" }), json!("3882")),
+        (json!({}), json!("3882")),
+        (json!({ "sheet_vehicle": "" }), json!(null)),
+    ] {
+        let mut body = body;
+        body["started_at"] = json!(at(10));
+        assert_eq!(send(&app, t, "PATCH", &uri, Some(body)).await.status, 204);
+        assert_eq!(calls(&app, t, "").await[0]["sheet_vehicle"], want);
+    }
     assert!(app.logs().is_empty());
 }
 
@@ -560,6 +571,10 @@ async fn rejects_bad_input_and_other_roles() {
         (
             json!({ "started_at": at(0), "sheet_date": "2026-02-30" }),
             "invalid_sheet_date",
+        ),
+        (
+            json!({ "started_at": at(0), "sheet_vehicle": "12345678901" }),
+            "invalid_sheet_vehicle",
         ),
         (
             json!({ "started_at": at(0), "sheet_date": "2026-2-3" }),
