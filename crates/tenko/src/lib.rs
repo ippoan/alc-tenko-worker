@@ -22,6 +22,7 @@
 //! - [`measurement_marks`] — 検知器の測定に人が付ける始業・中間・終業の印と、測定の頃の車両 (運行管理者席の鍵・admin・ログインした運行管理者だけ)
 //! - [`phone_call_link`] — 着信の番号の持ち主 (LINE WORKS の人) と社員の結び付け (運行管理者席の鍵と admin だけ)
 //! - [`phone_digest`] — 未登録の番号の着信の、平日の朝 7 時のまとめ (worker の Cron Trigger が呼ぶ。土日祝は送らない)
+//! - [`sheet_runs`] — 点呼簿 (Excel) の振り分けの日ごとの実行の記録と、13 時の知らせ (worker の Cron Trigger が呼ぶ。日曜・祝日は送らない)
 //! - [`offices`] — 点呼の営業所と、運行管理者・車両の所属 (自動点呼の判定で点呼の方法を決める。権限はテナントのヘッダーだけ)
 //! - [`companies`] — 点呼の事業者と営業所の振り分け (admin だけ。届出の値・申請済みの控えは事業者ごと。Refs ippoan/alc-app#676)
 //! - [`consignments`] — 事業者間遠隔点呼の受委託 (委託の営業所 → 受託の営業所・許可・期間。admin だけ)
@@ -68,6 +69,7 @@ pub mod records;
 pub mod schedules;
 pub mod seat_managers;
 pub mod settings;
+pub mod sheet_runs;
 pub mod stale;
 pub mod webhooks;
 
@@ -152,6 +154,7 @@ pub fn router() -> Router<AppState> {
         .merge(phone_call_link::router())
         .merge(phone_calls::router())
         .merge(seat_managers::router())
+        .merge(sheet_runs::router())
         .merge(companies::router())
         .merge(consignments::router())
         .merge(call::tenant_router())

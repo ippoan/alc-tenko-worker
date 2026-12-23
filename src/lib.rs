@@ -27,7 +27,7 @@ use futures_util::future::join;
 use futures_util::lock::Mutex;
 use tenko::deliver::{deliver_all, Outbox, Sender};
 use tenko::mail::{notify_all, SharedMailer};
-use tenko::{it_pending, overdue, phone_digest, stale};
+use tenko::{it_pending, overdue, phone_digest, sheet_runs, stale};
 use tenko::{router, AppState, LogSink};
 use tower_service::Service;
 use worker::{
@@ -150,6 +150,7 @@ async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> Result<Response<Body
 /// 定時実行 (wrangler.toml の `[triggers]`、本番だけ)。cron の式で分ける:
 /// - `it_pending::CRON` (毎朝 06:00 日本時間) — IT点呼 の判定待ちのまとめを notify のグループ「IT点呼通知」へ (crates/tenko の `it_pending::run`)
 /// - `phone_digest::CRON` (毎朝 07:00 日本時間。土日祝は送らない) — 未登録の番号の着信のまとめを notify のグループ「着信の名前なし」へ (crates/tenko の `phone_digest::run`)
+/// - `sheet_runs::CRON` (毎日 13:00 日本時間。日曜・祝日は送らない) — 点呼簿の振り分けがまだの日・「要確認」の残る日を、同じグループへ (crates/tenko の `sheet_runs::run`)
 /// - それ以外 (毎時 0 分) — 予定超過の確認 (crates/tenko の `overdue::run`。webhook と、グループ「点呼の異常」へのメール)、
 ///   その**後に**止まった点呼の自動取消 (crates/tenko の `stale::run`。取消が予定超過の通知を握りつぶさないよう、この順。
 ///   取消した本番の点呼ごとに `tenko_cancelled` を webhook とグループ「点呼の異常」へのメールで送る)
@@ -168,6 +169,12 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         let (sent, failed) =
             it_pending::run(Arc::new(Mutex::new(pg)), anomaly_mailer(&env), log_sink()).await;
         console_log!("tenko: it pending mail sent {sent} failed {failed}");
+        return;
+    }
+    if event.cron() == sheet_runs::CRON {
+        let state = app_state(&env, Arc::new(Mutex::new(pg)), Outbox::default());
+        let sent = sheet_runs::run(&state).await;
+        console_log!("tenko: sheet run notice sent {sent}");
         return;
     }
     if event.cron() == phone_digest::CRON {
