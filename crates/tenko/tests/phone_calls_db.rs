@@ -1807,7 +1807,7 @@ async fn sheet_runs_are_kept_per_office_and_day() {
 async fn missing_sheet_runs_are_noticed_at_one_oclock() {
     let (app, fake) = app_with_owners(owners(&[])).await;
     let t = tenant().await;
-    let group = notify_group(t, NOTICE_GROUP).await;
+    let group = notify_group(t, tenko::sheet_runs::NOTICE_GROUP).await;
     let boss = format!("u-{t}");
     notice_member(t, group, &boss, true).await;
     let (a, b, old) = (
@@ -1870,7 +1870,7 @@ async fn missing_sheet_runs_are_noticed_at_one_oclock() {
 async fn days_without_any_record_are_noticed_by_the_unmarked_calls() {
     let (app, fake) = app_with_owners(owners(&[])).await;
     let t = tenant().await;
-    let group = notify_group(t, NOTICE_GROUP).await;
+    let group = notify_group(t, tenko::sheet_runs::NOTICE_GROUP).await;
     let boss = format!("u-{t}");
     notice_member(t, group, &boss, true).await;
     let call = |at: &str| json!({ "started_at": at, "phone_mac": MAC, "caller_number": null });
@@ -1917,19 +1917,12 @@ async fn days_without_any_record_are_noticed_by_the_unmarked_calls() {
              12/23 まだ振り分けていません (印の無い電話 1 件)"
         )]
     );
-    // 専用のグループに人が居れば、その人だけに送る
-    let sheet_group = notify_group(t, tenko::sheet_runs::NOTICE_GROUP).await;
-    let clerk = format!("u-sheet-{t}");
-    notice_member(t, sheet_group, &clerk, true).await;
+    // 「着信の名前なし」だけの人には送らない
+    let other = notify_group(t, NOTICE_GROUP).await;
+    let outsider = format!("u-other-{t}");
+    notice_member(t, other, &outsider, true).await;
     tenko::sheet_runs::run(&state).await;
-    let sent = fake.take_sent();
-    assert_eq!(sent.iter().filter(|(to, _)| *to == clerk).count(), 1);
-    assert!(mine(sent).is_empty());
-    exec(
-        "DELETE FROM alc_api.notify_groups WHERE id = $1",
-        &[&sheet_group],
-    )
-    .await;
+    assert!(fake.take_sent().iter().all(|(to, _)| *to != outsider));
     // 営業所が使い始めた日からは、営業所ごとの記録で見る
     let a = office(t, "A 本社", None).await;
     ran(&app, t, a, "2026-12-24T01:00:00Z", "2026-12-23", (0, 0)).await;
