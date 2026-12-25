@@ -11,8 +11,9 @@
 //! 5 日まで。画面の帯と同じ) のうち、まだ振り分けていない日と「要確認」が残っている日を、着信の知らせと同じ人
 //! ([`crate::phone_calls::NOTICE_GROUP`]) へ LINE WORKS で 1 通にして送る。日曜と祝日は送らない (土曜は送る)。
 //! 「振り分けた」は、その日が終わった後に実行したとき (当日の実行だけでは、その後の電話が残る)。
-//! 本文は営業所ごとに分ける。[`IDLE_DAYS`] 日の間に 1 回も実行していない営業所は載せず (点呼簿を使っていない・やめた)、
-//! 使い始めた日より前は数えない。車両の分からない件数は、その日の一番新しい実行のものを最後に 1 つにまとめる。
+//! 本文は営業所ごとに分け、一度でも実行した営業所は、何日実行していなくても載せる。使い始めた日より前は数えない。
+//! **どの営業所の記録も無い日も黙らない** (画面で営業所を選ばないと記録は残らない): 印の無い電話が在れば、その件数を知らせる。
+//! 車両の分からない件数は、その日の一番新しい実行のものを最後に 1 つにまとめる。
 //!
 //! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_query`。
 
@@ -24,7 +25,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use chrono::{DateTime, Datelike, Days, Duration, NaiveDate, Utc, Weekday};
+use chrono::{DateTime, Datelike, Days, NaiveDate, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_postgres::types::Type;
@@ -40,9 +41,6 @@ use crate::AppState;
 
 /// 04:00 UTC = 13:00 日本時間 (wrangler.toml の `[triggers]`)。worker の `scheduled` はこの式で分ける
 pub const CRON: &str = "0 4 * * *";
-
-/// この日数の間に 1 回も実行していない営業所は、知らせに載せない
-pub const IDLE_DAYS: i64 = 7;
 
 #[derive(Debug, Deserialize)]
 pub struct Range {
@@ -75,14 +73,19 @@ pub mod sql {
     pub const LIST: &str = "SELECT office_id, sheet_date, ran_at, auto_count, undecided_count, unknown_count \
          FROM alc_api.tenko_sheet_office_runs \
          WHERE tenant_id = $1 AND sheet_date >= $2 AND sheet_date <= $3 ORDER BY sheet_date, office_id";
-    /// $2 の後に実行した営業所の、事業者の名前を付けた名前と、使い始めた日
+    /// 一度でも実行した営業所の、事業者の名前を付けた名前と、使い始めた日
     pub const OFFICES: &str =
         "SELECT o.id, concat_ws(' ', COALESCE(c.name, o.company_name), o.name), min(r.sheet_date) \
          FROM alc_api.tenko_sheet_office_runs r \
          JOIN alc_api.tenko_offices o ON o.tenant_id = r.tenant_id AND o.id = r.office_id \
          LEFT JOIN alc_api.tenko_companies c ON c.tenant_id = o.tenant_id AND c.id = o.company_id \
-         WHERE r.tenant_id = $1 GROUP BY o.id, o.name, o.company_name, c.name \
-         HAVING max(r.ran_at) > $2 ORDER BY 2, 1";
+         WHERE r.tenant_id = $1 GROUP BY o.id, o.name, o.company_name, c.name ORDER BY 2, 1";
+    /// 点呼簿の日付が $2 以上・$3 未満の、印の無い電話の件数 (日ごと)。$4・$5 は読む着信の時刻の範囲 (別の日へ移した分も拾えるよう広く取る)
+    pub const UNMARKED: &str = "SELECT d.day, count(*) FROM alc_api.phone_calls c \
+         CROSS JOIN LATERAL (SELECT COALESCE(c.sheet_date, (c.started_at AT TIME ZONE 'Asia/Tokyo')::date) AS day) d \
+         WHERE c.tenant_id = $1 AND c.started_at >= $4 AND c.started_at < $5 AND d.day >= $2 AND d.day < $3 \
+           AND c.deleted_at IS NULL AND NOT c.dev AND cardinality(c.tenko_kinds) = 0 \
+         GROUP BY d.day";
     pub const SAVE: &str = "INSERT INTO alc_api.tenko_sheet_office_runs \
          (tenant_id, office_id, sheet_date, ran_at, auto_count, undecided_count, unknown_count) \
          SELECT $1, id, $3, $4, $5, $6, $7 FROM alc_api.tenko_offices WHERE tenant_id = $1 AND id = $2 \
@@ -130,18 +133,11 @@ struct Office {
 
 impl TxOutput for Office {}
 
-async fn offices(
-    pg: &mut PgClient,
-    tenant_id: Uuid,
-    since: DateTime<Utc>,
-) -> Result<Vec<Office>, Error> {
+async fn offices(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<Office>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let rows = tx
-                .query_typed(
-                    sql::OFFICES,
-                    &[(&tenant_id, Type::UUID), (&since, Type::TIMESTAMPTZ)],
-                )
+                .query_typed(sql::OFFICES, &[(&tenant_id, Type::UUID)])
                 .await?;
             Ok(rows
                 .iter()
@@ -149,6 +145,48 @@ async fn offices(
                     id: r.get(0),
                     name: r.get(1),
                     first: r.get(2),
+                })
+                .collect())
+        })
+    })
+    .await
+}
+
+/// その日の、印の無い電話の件数
+struct Unmarked {
+    day: NaiveDate,
+    count: i64,
+}
+
+impl TxOutput for Unmarked {}
+
+async fn unmarked(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    from: NaiveDate,
+    today: NaiveDate,
+) -> Result<Vec<Unmarked>, Error> {
+    let start = midnight(from - Days::new(1));
+    let end = midnight(today + Days::new(1));
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let rows = tx
+                .query_typed(
+                    sql::UNMARKED,
+                    &[
+                        (&tenant_id, Type::UUID),
+                        (&from, Type::DATE),
+                        (&today, Type::DATE),
+                        (&start, Type::TIMESTAMPTZ),
+                        (&end, Type::TIMESTAMPTZ),
+                    ],
+                )
+                .await?;
+            Ok(rows
+                .iter()
+                .map(|r| Unmarked {
+                    day: r.get(0),
+                    count: r.get(1),
                 })
                 .collect())
         })
@@ -237,6 +275,7 @@ fn text_of(
     today: NaiveDate,
     offices: &[Office],
     runs: &[Run],
+    unmarked: &[Unmarked],
 ) -> Option<String> {
     let days = |from: NaiveDate| from.iter_days().take_while(move |day| *day < today);
     let section = |name: &str, lines: Vec<String>| {
@@ -265,7 +304,24 @@ fn text_of(
         (last.unknown_count > 0)
             .then(|| format!("{} 要確認 {} 件", day.format("%m/%d"), last.unknown_count))
     };
-    let mut sections: Vec<String> = offices.iter().filter_map(of_office).collect();
+    // どの営業所もまだ使い始めていない日
+    let no_record = |day: NaiveDate| {
+        let left = unmarked.iter().find(|u| u.day == day)?;
+        offices.iter().all(|o| day < o.first).then(|| {
+            let label = day.format("%m/%d");
+            format!(
+                "{label} まだ振り分けていません (印の無い電話 {} 件)",
+                left.count
+            )
+        })
+    };
+    let mut sections: Vec<String> = section(
+        "振り分けの記録がありません",
+        days(oldest).filter_map(no_record).collect(),
+    )
+    .into_iter()
+    .collect();
+    sections.extend(offices.iter().filter_map(of_office));
     sections.extend(section(
         "車両の分からない電話",
         days(oldest).filter_map(unknown).collect(),
@@ -303,13 +359,12 @@ pub async fn run(state: &AppState) -> usize {
 
 /// 送る間は DB の lock も transaction も持たない
 async fn send(state: &AppState, tenant_id: Uuid, today: NaiveDate) -> Result<bool, Error> {
-    let since = now(state) - Duration::days(IDLE_DAYS);
-    let offices = offices(&mut *state.pg.lock().await, tenant_id, since).await?;
+    let offices = offices(&mut *state.pg.lock().await, tenant_id).await?;
     let from = oldest_day(today);
     let range = Range { from, to: today };
-    let mut runs = list(&mut *state.pg.lock().await, tenant_id, range).await?;
-    runs.retain(|r| offices.iter().any(|o| o.id == r.office_id));
-    let Some(text) = text_of(from, today, &offices, &runs) else {
+    let runs = list(&mut *state.pg.lock().await, tenant_id, range).await?;
+    let unmarked = unmarked(&mut *state.pg.lock().await, tenant_id, from, today).await?;
+    let Some(text) = text_of(from, today, &offices, &runs, &unmarked) else {
         return Ok(false);
     };
     let to = notice_recipients(&mut *state.pg.lock().await, tenant_id).await?;

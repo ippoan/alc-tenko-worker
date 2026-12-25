@@ -1813,7 +1813,7 @@ async fn missing_sheet_runs_are_noticed_at_one_oclock() {
     let (a, b, old) = (
         office(t, "A 本社", None).await,
         office(t, "B 本社", None).await,
-        office(t, "C 使っていない", None).await,
+        office(t, "C 止まっている", None).await,
     );
     // 2026-12-24 (木) 13:00 に見るのは 12/21〜12/23
     for (office, now, day, counts) in [
@@ -1823,8 +1823,8 @@ async fn missing_sheet_runs_are_noticed_at_one_oclock() {
         (a, "2026-12-24T00:00:00Z", "2026-12-23", (2, 5)),
         // B は 12/23 から。車両の分からない件数は、一番新しい実行の物
         (b, "2026-12-24T01:00:00Z", "2026-12-23", (0, 1)),
-        // 7 日より前に使うのをやめた営業所は載せない
-        (old, "2026-12-17T03:00:00Z", "2026-12-16", (9, 9)),
+        // 7 日より前から実行していない営業所も、黙らずに載せる
+        (old, "2026-12-14T03:00:00Z", "2026-12-13", (9, 9)),
     ] {
         ran(&app, t, office, now, day, counts).await;
     }
@@ -1841,6 +1841,7 @@ async fn missing_sheet_runs_are_noticed_at_one_oclock() {
         mine(fake.take_sent()),
         [
             "【点呼簿の振り分け】\n■ A 本社\n12/22 まだ振り分けていません\n12/23 要確認 2 件\n\
+          ■ C 止まっている\n12/21 まだ振り分けていません\n12/22 まだ振り分けていません\n12/23 まだ振り分けていません\n\
           ■ 車両の分からない電話\n12/23 要確認 1 件\n\
           運行管理者の画面の「点呼簿 (Excel)」を開いて、振り分けてください"
         ]
@@ -1857,8 +1858,75 @@ async fn missing_sheet_runs_are_noticed_at_one_oclock() {
     // 残りが無ければ送らない
     ran(&app, t, a, "2026-12-24T05:00:00Z", "2026-12-22", (0, 0)).await;
     ran(&app, t, a, "2026-12-24T05:00:00Z", "2026-12-23", (0, 0)).await;
+    for day in ["2026-12-21", "2026-12-22", "2026-12-23"] {
+        ran(&app, t, old, "2026-12-24T05:00:00Z", day, (0, 0)).await;
+    }
     tenko::sheet_runs::run(&at("2026-12-24T04:00:00Z")).await;
     assert!(mine(fake.take_sent()).is_empty());
+}
+
+/// 画面で営業所を選ばず、記録が 1 件も残っていないときも、残っている電話で知らせる
+#[tokio::test]
+async fn days_without_any_record_are_noticed_by_the_unmarked_calls() {
+    let (app, fake) = app_with_owners(owners(&[])).await;
+    let t = tenant().await;
+    let group = notify_group(t, NOTICE_GROUP).await;
+    let boss = format!("u-{t}");
+    notice_member(t, group, &boss, true).await;
+    let call = |at: &str| json!({ "started_at": at, "phone_mac": MAC, "caller_number": null });
+    for at in [
+        "2026-12-20T14:59:59Z", // 12/20 は見ない
+        "2026-12-21T15:00:00Z", // 12/22 0:00
+        "2026-12-22T14:59:59Z", // 12/22 23:59:59
+        "2026-12-23T15:00:00Z", // 今日
+    ] {
+        post_call(&app, t, call(at)).await;
+    }
+    // 開発用の端末の電話と、印を付けた電話は数えない
+    let dev = Some(call("2026-12-21T03:00:00Z"));
+    let got = call_with(&app, "POST", CALLS, Some(t), DEV_SEAT, dev).await;
+    assert_eq!(got.status, 201);
+    let mut marked = call("2026-12-21T04:00:00Z");
+    let uri = format!("{CALLS}/{}", post_call(&app, t, marked.clone()).await);
+    marked["tenko_kinds"] = json!(["pre"]);
+    assert_eq!(send(&app, t, "PATCH", &uri, Some(marked)).await.status, 204);
+    // 点呼簿の日付を移した電話は、移した先の日に数える
+    let mut moved = call("2026-12-21T16:00:00Z");
+    let uri = format!("{CALLS}/{}", post_call(&app, t, moved.clone()).await);
+    moved["sheet_date"] = json!("2026-12-23");
+    assert_eq!(send(&app, t, "PATCH", &uri, Some(moved)).await.status, 204);
+
+    let mine = |sent: Vec<(String, String)>| -> Vec<String> {
+        sent.into_iter()
+            .filter(|(to, _)| *to == boss)
+            .map(|(_, text)| text)
+            .collect()
+    };
+    let state = digest_state(&app, &fake, "2026-12-24T04:00:00Z");
+    tenko::sheet_runs::run(&state).await;
+    let text = |days: &str| {
+        format!(
+            "【点呼簿の振り分け】\n{days}\n\
+             運行管理者の画面の「点呼簿 (Excel)」を開いて、振り分けてください"
+        )
+    };
+    assert_eq!(
+        mine(fake.take_sent()),
+        [text(
+            "■ 振り分けの記録がありません\n12/22 まだ振り分けていません (印の無い電話 2 件)\n\
+             12/23 まだ振り分けていません (印の無い電話 1 件)"
+        )]
+    );
+    // 営業所が使い始めた日からは、営業所ごとの記録で見る
+    let a = office(t, "A 本社", None).await;
+    ran(&app, t, a, "2026-12-24T01:00:00Z", "2026-12-23", (0, 0)).await;
+    tenko::sheet_runs::run(&state).await;
+    assert_eq!(
+        mine(fake.take_sent()),
+        [text(
+            "■ 振り分けの記録がありません\n12/22 まだ振り分けていません (印の無い電話 2 件)"
+        )]
+    );
 }
 
 #[tokio::test]
