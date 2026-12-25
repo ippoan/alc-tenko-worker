@@ -1917,6 +1917,19 @@ async fn days_without_any_record_are_noticed_by_the_unmarked_calls() {
              12/23 まだ振り分けていません (印の無い電話 1 件)"
         )]
     );
+    // 専用のグループに人が居れば、その人だけに送る
+    let sheet_group = notify_group(t, tenko::sheet_runs::NOTICE_GROUP).await;
+    let clerk = format!("u-sheet-{t}");
+    notice_member(t, sheet_group, &clerk, true).await;
+    tenko::sheet_runs::run(&state).await;
+    let sent = fake.take_sent();
+    assert_eq!(sent.iter().filter(|(to, _)| *to == clerk).count(), 1);
+    assert!(mine(sent).is_empty());
+    exec(
+        "DELETE FROM alc_api.notify_groups WHERE id = $1",
+        &[&sheet_group],
+    )
+    .await;
     // 営業所が使い始めた日からは、営業所ごとの記録で見る
     let a = office(t, "A 本社", None).await;
     ran(&app, t, a, "2026-12-24T01:00:00Z", "2026-12-23", (0, 0)).await;

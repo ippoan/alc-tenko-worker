@@ -8,8 +8,8 @@
 //!   `unknown_count` は車両が分からず、どの営業所の表にも入らない件数
 //!
 //! **13 時の知らせ** ([`run`]。worker の Cron Trigger [`CRON`]、本番だけ): 過去 3 日 (3 日前が土日祝なら、休みの前の平日まで。
-//! 5 日まで。画面の帯と同じ) のうち、まだ振り分けていない日と「要確認」が残っている日を、着信の知らせと同じ人
-//! ([`crate::phone_calls::NOTICE_GROUP`]) へ LINE WORKS で 1 通にして送る。日曜と祝日は送らない (土曜は送る)。
+//! 5 日まで。画面の帯と同じ) のうち、まだ振り分けていない日と「要確認」が残っている日を、notify のグループ
+//! 「点呼簿の振り分け」([`NOTICE_GROUP`]) の人へ (誰にも届かなければ、着信の知らせと同じ [`crate::phone_calls::NOTICE_GROUP`] の人へ) LINE WORKS で 1 通にして送る。日曜と祝日は送らない (土曜は送る)。
 //! 「振り分けた」は、その日が終わった後に実行したとき (当日の実行だけでは、その後の電話が残る)。
 //! 本文は営業所ごとに分け、一度でも実行した営業所は、何日実行していなくても載せる。使い始めた日より前は数えない。
 //! **どの営業所の記録も無い日も黙らない** (画面で営業所を選ばないと記録は残らない): 印の無い電話が在れば、その件数を知らせる。
@@ -34,13 +34,16 @@ use uuid::Uuid;
 
 use crate::jp_holiday::{holidays, is_weekday};
 use crate::phone_calls::{
-    bad, guard, in_jst, notice_recipients, now, send_to_all, written, Reject, User,
+    self, bad, guard, in_jst, notice_recipients, now, send_to_all, written, Reject, User,
 };
 use crate::phone_digest::{midnight, tenants, Tenant};
 use crate::AppState;
 
 /// 04:00 UTC = 13:00 日本時間 (wrangler.toml の `[triggers]`)。worker の `scheduled` はこの式で分ける
 pub const CRON: &str = "0 4 * * *";
+
+/// 知らせる宛先のグループ (alc-app の「LINE WORKS 通知」で選ぶ。alc-notify-worker の `TENKO_SHEET_GROUP` と同じ名前)
+pub const NOTICE_GROUP: &str = "点呼簿の振り分け";
 
 #[derive(Debug, Deserialize)]
 pub struct Range {
@@ -367,7 +370,12 @@ async fn send(state: &AppState, tenant_id: Uuid, today: NaiveDate) -> Result<boo
     let Some(text) = text_of(from, today, &offices, &runs, &unmarked) else {
         return Ok(false);
     };
-    let to = notice_recipients(&mut *state.pg.lock().await, tenant_id).await?;
+    let mut to = notice_recipients(&mut *state.pg.lock().await, tenant_id, NOTICE_GROUP).await?;
+    // 宛先をまだ選んでいない間も黙らない
+    if to.is_empty() {
+        let group = phone_calls::NOTICE_GROUP;
+        to = notice_recipients(&mut *state.pg.lock().await, tenant_id, group).await?;
+    }
     Ok(send_to_all(state, tenant_id, to, &text).await)
 }
 

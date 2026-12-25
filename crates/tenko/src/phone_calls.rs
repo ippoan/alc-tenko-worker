@@ -1102,13 +1102,14 @@ async fn set_employees(
 pub(crate) async fn notice_recipients(
     pg: &mut PgClient,
     tenant_id: Uuid,
+    group: &'static str,
 ) -> Result<Vec<String>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let rows = tx
                 .query_typed(
                     sql::NOTICE_RECIPIENTS,
-                    &[(&tenant_id, Type::UUID), (&NOTICE_GROUP, Type::TEXT)],
+                    &[(&tenant_id, Type::UUID), (&group, Type::TEXT)],
                 )
                 .await?;
             Ok(rows.iter().map(|r| r.get(0)).collect())
@@ -1233,7 +1234,7 @@ async fn notify_unlinked(
     owners: Pairs,
     matches: Matches,
 ) -> Result<(), Error> {
-    let to = notice_recipients(&mut *state.pg.lock().await, tenant_id).await?;
+    let to = notice_recipients(&mut *state.pg.lock().await, tenant_id, NOTICE_GROUP).await?;
     if to.is_empty() {
         return Ok(());
     }
