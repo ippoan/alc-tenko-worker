@@ -15,7 +15,9 @@ use tokio_postgres::Error;
 use uuid::Uuid;
 
 use crate::jp_holiday::is_weekday;
-use crate::phone_calls::{in_jst, notice_recipients, now, send_to_all, text_of, Unnamed};
+use crate::phone_calls::{
+    in_jst, notice_recipients, now, send_to_all, text_of, Unnamed, NOTICE_GROUP,
+};
 use crate::AppState;
 
 /// 22:00 UTC = 07:00 日本時間 (wrangler.toml の `[triggers]`)。worker の `scheduled` はこの式で分ける
@@ -134,7 +136,7 @@ async fn send(
     first: NaiveDate,
     today: NaiveDate,
 ) -> Result<bool, Error> {
-    let to = notice_recipients(&mut *state.pg.lock().await, tenant_id).await?;
+    let to = notice_recipients(&mut *state.pg.lock().await, tenant_id, NOTICE_GROUP).await?;
     if to.is_empty() {
         return Ok(false);
     }
