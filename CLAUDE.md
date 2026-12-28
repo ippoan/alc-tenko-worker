@@ -102,6 +102,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   POST は**運行管理者席の鍵だけ** (席 = auth-worker が付ける `X-Device-Id`。直前と同じ人なら書かない)、GET は **admin だけ**
   (営業所は読む時点の `tenko_office_devices` で引く)。dev端末の席の行は `dev = true` で残す (dev の軸の RLS は持たない)。
 - **携帯への電話の着信履歴** (`phone_calls.rs`、`/api/tenko/phone-calls`・`/api/tenko/phone-call-phones`、alc-migrations 275): どの口も**運行管理者席の鍵と admin だけ**。
+  例外は自動の書き込み 2 つ (`PUT /{id}` と、`relink` でない `history`) で、ESP32 をつないだキオスクの鍵にも開ける (`record_guard`。一覧・書き直し・削除は開けない)。
   自動の行 (`PUT`) は id を画面が決め、空いている欄だけを埋める (一度入った値と、人が書いた名前・メモは変えない)。`PATCH` は自動の行では名前とメモだけ。
   **番号は個人情報なので、消すときは値ごと消す** (`DELETE`。どの携帯にいつ、だけを印付きで残す)。携帯の履歴の読み直し (`history`) や送り直しで戻さない。
   **かけてきた社員** (`employee_id`、alc-migrations 276) は、番号が新しく入った書き込みの後に `link` が引く: Service Binding `ALC_LINEWORKS` の
@@ -143,7 +144,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   人が付けた始業・中間・終業だけを残す (自動では付けない)。**旧検知機のアルコールの値を受けない・残さない** (本文の知らない欄は 400、`ref` は社員番号と時刻だけ)。着信の表には混ぜない。
   dev の軸の RLS は持たず、`dev` の列で分ける (dev端末は本番の印を変えられない)。車両は `dtakologs` からその日の一番近い 1 行を SQL の中で選び、残さない。乗務員の当て方
   (`driver_matches!`)・日数・時刻の形は `phone_calls.rs` と共用。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 4・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・manager_roster_db 9・manager_short_names_db 3・measurement_marks_db 5・office_short_names_db 3・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 25・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 40・admin_db 4・call_db 2・companies_db 3・consignments_db 2・deliver_db 2・failures_db 1・filing_db 4・filings_db 2・filing_archives_db 6・fire_db 2・it_pending_db 3・mail_db 6・manager_roster_db 9・manager_short_names_db 3・measurement_marks_db 5・office_short_names_db 3・offices_db 7・overdue_db 5・phone_book_db 8・phone_calls_db 36・records_db 10・schedules_db 8・seat_managers_db 3・stale_db 4・views_db 3)
   はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-devices-worker と同じ rev)。
