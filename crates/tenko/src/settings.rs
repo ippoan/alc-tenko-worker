@@ -2,7 +2,7 @@
 //! 業務前 十九・業務後 十)。超過の確認 ([`crate::overdue`]) がこの値を使う。rust-alc-api には無い口。
 //!
 //! - `GET /tenko/settings` — `{"overdue_minutes": 60, "vitals_auto_remote": false, "vitals_out_of_range_action": "interrupt",
-//!   "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null}`。
+//!   "vitals_cancel_reason": null, "vitals_cancel_alternative_measure": null, "remote_instruction": null, ...}`。
 //!   行が無ければ既定の [`DEFAULT_OVERDUE_MINUTES`]・`false`・`"interrupt"`・`null`・`null`
 //! - `PUT /tenko/settings` — 本文 `{"overdue_minutes": N, "vitals_out_of_range_action": "...", "vitals_auto_remote": bool}`
 //!   (N は 1〜1440 の整数) で置き換える (upsert)。後ろの 2 つは省略できる (どちらも無ければ今の値のまま)。応答は保存後の設定。
@@ -25,6 +25,10 @@
 //! measurements-worker が入れる理由と代替措置 (業務前 二十・二十三 のタ)。NULL = 既定の文 (measurements-worker が持つ)。PUT は:
 //! - 項目を送らない・`null` — 今の値のまま (古い画面)
 //! - 送る — 前後の空白を除いて空なら NULL (既定の文へ戻す)、空でなければその文
+//!
+//! `remote_instruction` (alc-migrations 300、Refs ippoan/alc-app#1317) は、遠隔点呼で始める業務前の点呼の指示事項のうち全員に共通の文
+//! (点呼受付で登録する。乗務員ごとの文は [`crate::employee_instructions`])。measurements-worker が点呼の開始で点呼へ写す。NULL = 未登録。
+//! PUT の扱いは `vitals_cancel_reason` と同じ (送らない・`null` = 今のまま、空 = NULL へ戻す)
 //!
 //! 業務後の予定の初期値 (alc-migrations 266、Refs ippoan/alc-app#676。業務前の予定を作るときに業務後の予定も一緒に作る画面が読む):
 //! - `post_operation_overdue_notify` — 業務後の予定の「予定超過を通知する」の初期値。NULL = true ([`DEFAULT_POST_OPERATION_OVERDUE_NOTIFY`])
@@ -78,6 +82,8 @@ pub struct TenkoSettings {
     pub post_operation_overdue_notify: Option<bool>,
     /// 業務後の予定の時刻の初期値 = 業務前の時刻 + この分数 (NULL = 480)
     pub post_operation_offset_minutes: Option<i32>,
+    /// 遠隔点呼で始める業務前の点呼の指示事項のうち全員に共通の文 (NULL = 未登録)
+    pub remote_instruction: Option<String>,
 }
 
 impl TenkoSettings {
@@ -91,6 +97,7 @@ impl TenkoSettings {
             vitals_cancel_alternative_measure: None,
             post_operation_overdue_notify: None,
             post_operation_offset_minutes: None,
+            remote_instruction: None,
         }
     }
 
@@ -100,6 +107,7 @@ impl TenkoSettings {
             vitals_cancel_alternative_measure: r.get(3),
             post_operation_overdue_notify: r.get(4),
             post_operation_offset_minutes: r.get(5),
+            remote_instruction: r.get(6),
             ..Self::new(r.get(0), r.get(1))
         }
     }
@@ -144,6 +152,9 @@ pub struct TenkoSettingsInput {
     /// 同上。値は 1〜1440
     #[serde(default, deserialize_with = "present")]
     pub post_operation_offset_minutes: Option<Option<i32>>,
+    /// 送らない・null = 今のまま。空 (空白だけ) = NULL へ戻す
+    #[serde(default)]
+    pub remote_instruction: Option<String>,
 }
 
 /// 来ていた欄を `Some` で包む (`null` も「来ていた」として `Some(None)` にする)。来ていなければ `#[serde(default)]` の `None`
@@ -170,6 +181,7 @@ pub struct SettingsPatch {
     /// 送らない = None (今のまま)、Some(None) = NULL、Some(Some) = その値
     pub post_operation_overdue_notify: Option<Option<bool>>,
     pub post_operation_offset_minutes: Option<Option<i32>>,
+    pub remote_instruction: Option<String>,
 }
 
 impl TxOutput for TenkoSettings {}
@@ -178,7 +190,7 @@ pub mod sql {
     /// $1 tenant_id
     pub const GET: &str = "SELECT overdue_minutes, vitals_out_of_range_action, \
          vitals_cancel_reason, vitals_cancel_alternative_measure, \
-         post_operation_overdue_notify, post_operation_offset_minutes \
+         post_operation_overdue_notify, post_operation_offset_minutes, remote_instruction \
          FROM alc_api.tenko_settings WHERE tenant_id = $1";
 
     /// $1 tenant_id / $2 overdue_minutes / $3 vitals_out_of_range_action / $4 API の旧 bool
@@ -187,13 +199,13 @@ pub mod sql {
     /// $5 vitals_cancel_reason / $6 vitals_cancel_alternative_measure: NULL = 今の値のまま、
     /// それ以外は前後の空白を除いて空なら NULL (既定の文へ戻す)。
     /// $7 post_operation_overdue_notify を送ったか / $8 その値 / $9 post_operation_offset_minutes を送ったか / $10 その値
-    /// (送っていなければ今の値のまま、送った null は NULL)
+    /// (送っていなければ今の値のまま、送った null は NULL)。$11 remote_instruction: $5・$6 と同じ
     pub const UPSERT: &str = "INSERT INTO alc_api.tenko_settings AS s \
          (tenant_id, overdue_minutes, vitals_out_of_range_action, \
          vitals_cancel_reason, vitals_cancel_alternative_measure, \
-         post_operation_overdue_notify, post_operation_offset_minutes) \
+         post_operation_overdue_notify, post_operation_offset_minutes, remote_instruction) \
          VALUES ($1, $2, COALESCE($3, CASE WHEN $4 THEN 'auto_remote' ELSE 'interrupt' END), \
-         NULLIF(btrim($5), ''), NULLIF(btrim($6), ''), $8, $10) \
+         NULLIF(btrim($5), ''), NULLIF(btrim($6), ''), $8, $10, NULLIF(btrim($11), '')) \
          ON CONFLICT (tenant_id) DO UPDATE SET overdue_minutes = EXCLUDED.overdue_minutes, \
          vitals_out_of_range_action = COALESCE($3, CASE WHEN $4 THEN 'auto_remote' \
          WHEN NOT $4 AND s.vitals_out_of_range_action = 'auto_remote' THEN 'interrupt' \
@@ -204,10 +216,12 @@ pub mod sql {
          ELSE NULLIF(btrim($6), '') END, \
          post_operation_overdue_notify = CASE WHEN $7 THEN $8 ELSE s.post_operation_overdue_notify END, \
          post_operation_offset_minutes = CASE WHEN $9 THEN $10 ELSE s.post_operation_offset_minutes END, \
+         remote_instruction = CASE WHEN $11 IS NULL THEN s.remote_instruction \
+         ELSE NULLIF(btrim($11), '') END, \
          updated_at = NOW() \
          RETURNING overdue_minutes, vitals_out_of_range_action, \
          vitals_cancel_reason, vitals_cancel_alternative_measure, \
-         post_operation_overdue_notify, post_operation_offset_minutes";
+         post_operation_overdue_notify, post_operation_offset_minutes, remote_instruction";
 }
 
 pub async fn get_settings(pg: &mut PgClient, tenant_id: Uuid) -> Result<TenkoSettings, Error> {
@@ -241,6 +255,7 @@ pub async fn put_settings(
         cancel_alternative_measure,
         post_operation_overdue_notify,
         post_operation_offset_minutes,
+        remote_instruction,
     } = patch;
     let action: Option<&'static str> = action.map(OutOfRangeAction::as_str);
     let notify_sent = post_operation_overdue_notify.is_some();
@@ -263,6 +278,7 @@ pub async fn put_settings(
                         (&notify, Type::BOOL),
                         (&offset_sent, Type::BOOL),
                         (&offset, Type::INT4),
+                        (&remote_instruction, Type::TEXT),
                     ],
                 )
                 .await?;
@@ -317,6 +333,7 @@ async fn put_handler(
             cancel_alternative_measure: body.vitals_cancel_alternative_measure,
             post_operation_overdue_notify: body.post_operation_overdue_notify,
             post_operation_offset_minutes: body.post_operation_offset_minutes,
+            remote_instruction: body.remote_instruction,
         },
     )
     .await
