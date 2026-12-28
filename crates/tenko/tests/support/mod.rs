@@ -73,6 +73,7 @@ pub const TABLES: &[&str] = &[
     "tenko_measurement_marks",
     "tenko_sheet_office_runs",
     "tenko_employee_instructions",
+    "tenko_instruction_history",
     "car_inspection",
 ];
 

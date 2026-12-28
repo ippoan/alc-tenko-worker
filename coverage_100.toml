@@ -150,6 +150,9 @@ path = "crates/tenko/src/jp_holiday.rs"
 [[files]]
 path = "crates/tenko/src/employee_instructions.rs"
 
+[[files]]
+path = "crates/tenko/src/instruction_history.rs"
+
 # 点呼簿の振り分けの実行の記録と 13 時の知らせ (tests/phone_calls_db.rs)
 [[files]]
 path = "crates/tenko/src/sheet_runs.rs"

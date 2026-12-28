@@ -52,6 +52,7 @@ pub mod filing;
 pub mod filing_archives;
 pub mod filings;
 pub mod fire;
+pub mod instruction_history;
 pub mod it_pending;
 pub mod jp_holiday;
 pub mod mail;
@@ -147,6 +148,7 @@ pub fn router() -> Router<AppState> {
         .merge(filing::router())
         .merge(filing_archives::router())
         .merge(filings::router())
+        .merge(instruction_history::router())
         .merge(measurement_marks::router())
         .merge(manager_roster::router())
         .merge(manager_short_names::router())
