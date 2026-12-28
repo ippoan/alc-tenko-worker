@@ -28,7 +28,7 @@
 //!
 //! `remote_instruction` (alc-migrations 300、Refs ippoan/alc-app#1317) は、遠隔点呼で始める業務前の点呼の指示事項のうち全員に共通の文
 //! (点呼受付で登録する。乗務員ごとの文は [`crate::employee_instructions`])。measurements-worker が点呼の開始で点呼へ写す。NULL = 未登録。
-//! PUT の扱いは `vitals_cancel_reason` と同じ (送らない・`null` = 今のまま、空 = NULL へ戻す)
+//! 変えたら履歴 ([`crate::instruction_history`]) に残す。PUT の扱いは `vitals_cancel_reason` と同じ (送らない・`null` = 今のまま、空 = NULL へ戻す)
 //!
 //! 業務後の予定の初期値 (alc-migrations 266、Refs ippoan/alc-app#676。業務前の予定を作るときに業務後の予定も一緒に作る画面が読む):
 //! - `post_operation_overdue_notify` — 業務後の予定の「予定超過を通知する」の初期値。NULL = true ([`DEFAULT_POST_OPERATION_OVERDUE_NOTIFY`])
@@ -42,7 +42,7 @@
 use alc_core_wasm::TenantId;
 use alc_worker_db::{PgClient, TxOutput};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
@@ -52,7 +52,9 @@ use tokio_postgres::types::Type;
 use tokio_postgres::Error;
 use uuid::Uuid;
 
+use crate::instruction_history::{change_common, Actor};
 use crate::overdue::DEFAULT_OVERDUE_MINUTES;
+use crate::phone_calls::User;
 use crate::AppState;
 
 /// 分数の範囲 (表の CHECK と同じ)
@@ -247,6 +249,7 @@ pub async fn put_settings(
     tenant_id: Uuid,
     overdue_minutes: i32,
     patch: SettingsPatch,
+    actor: Actor,
 ) -> Result<TenkoSettings, Error> {
     let SettingsPatch {
         action,
@@ -264,6 +267,9 @@ pub async fn put_settings(
     let offset = post_operation_offset_minutes.flatten();
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
+            if let Some(new) = &remote_instruction {
+                change_common(tx, tenant_id, new, &actor).await?;
+            }
             let row = tx
                 .query_typed_one(
                     sql::UPSERT,
@@ -310,6 +316,8 @@ async fn get_handler(
 async fn put_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: User,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let Ok(body) = serde_json::from_slice::<TenkoSettingsInput>(&body) else {
@@ -335,6 +343,7 @@ async fn put_handler(
             post_operation_offset_minutes: body.post_operation_offset_minutes,
             remote_instruction: body.remote_instruction,
         },
+        Actor::new(&user, &headers),
     )
     .await
     {

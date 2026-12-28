@@ -12,6 +12,8 @@
 //! `mode`: `once` = 次の 1 回 / `period` = `starts_on` から `ends_on` まで (日本時間の日。両端を含む) / `until_deleted` = 消すまで。
 //! 日付は `period` だけに付ける (ほかでは送られても捨てる)。
 //!
+//! 登録・変更・削除は履歴 ([`crate::instruction_history`]) に残す。
+//!
 //! 検める欄 (400 `{"error": "<語>"}`): `invalid_body`・`invalid_text` (空か 500 文字超)・`invalid_period` (日付が無い・期限が開始日より前)・
 //! `invalid_employee` (在籍の社員でない)。dev の軸は持たない (点呼の設定と同じ)。ログ・エラー応答は固定の語だけ。
 
@@ -19,7 +21,7 @@ use alc_core_wasm::{DeviceDevSlot, TenantId};
 use alc_worker_db::{PgClient, TxOutput};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::{Extension, Json, Router};
@@ -31,6 +33,7 @@ use tokio_postgres::Error;
 use uuid::Uuid;
 
 use crate::filing::error as status_error;
+use crate::instruction_history::{actor_name, close_entry, open_entry, Actor, Ended};
 use crate::phone_calls::{bad, guard, tidy, too_long, Reject, User};
 use crate::AppState;
 
@@ -174,6 +177,7 @@ pub async fn save(
     tenant_id: Uuid,
     replaces: Option<Uuid>,
     entry: Entry,
+    actor: Actor,
 ) -> Result<Saved, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
@@ -195,15 +199,19 @@ pub async fn save(
                 return Ok(Saved::NoEmployee);
             };
             let id: Uuid = row.get(0);
+            let by = actor_name(tx, tenant_id, &actor).await?;
             let Some(old) = replaces else {
+                open_entry(tx, tenant_id, id, &by).await?;
                 return Ok(Saved::Id(id));
             };
+            close_entry(tx, tenant_id, old, &by, Ended::Changed).await?;
             let args = |id| [(&tenant_id as _, Type::UUID), (id as _, Type::UUID)];
             if tx.execute_typed(sql::DELETE, &args(&old)).await? == 0 {
                 // 前の登録が無いので、足した分も取り消す
                 tx.execute_typed(sql::DELETE, &args(&id)).await?;
                 return Ok(Saved::Missing);
             }
+            open_entry(tx, tenant_id, id, &by).await?;
             Ok(Saved::Id(id))
         })
     })
@@ -211,9 +219,16 @@ pub async fn save(
 }
 
 /// 消した行が在ったか
-pub async fn delete(pg: &mut PgClient, tenant_id: Uuid, id: Uuid) -> Result<bool, Error> {
+pub async fn delete(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    id: Uuid,
+    actor: Actor,
+) -> Result<bool, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
+            let by = actor_name(tx, tenant_id, &actor).await?;
+            close_entry(tx, tenant_id, id, &by, Ended::Deleted).await?;
             Ok(tx
                 .execute_typed(sql::DELETE, &[(&tenant_id, Type::UUID), (&id, Type::UUID)])
                 .await?
@@ -260,10 +275,18 @@ async fn save_response(
     tenant_id: Uuid,
     replaces: Option<Uuid>,
     input: Result<Json<Input>, JsonRejection>,
+    actor: Actor,
 ) -> Result<Response, Reject> {
     let Json(input) = input.map_err(|_| bad("invalid_body"))?;
     let entry = input.check()?;
-    let got = save(&mut *state.pg.lock().await, tenant_id, replaces, entry).await;
+    let got = save(
+        &mut *state.pg.lock().await,
+        tenant_id,
+        replaces,
+        entry,
+        actor,
+    )
+    .await;
     let ok = if replaces.is_some() {
         StatusCode::OK
     } else {
@@ -284,10 +307,11 @@ async fn create_handler(
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Extension(dev): Extension<DeviceDevSlot>,
     user: User,
+    headers: HeaderMap,
     input: Result<Json<Input>, JsonRejection>,
 ) -> Result<Response, Reject> {
     guard(&state, tenant_id, &dev, &user).await?;
-    save_response(&state, tenant_id, None, input).await
+    save_response(&state, tenant_id, None, input, Actor::new(&user, &headers)).await
 }
 
 async fn update_handler(
@@ -295,11 +319,19 @@ async fn update_handler(
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Extension(dev): Extension<DeviceDevSlot>,
     user: User,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
     input: Result<Json<Input>, JsonRejection>,
 ) -> Result<Response, Reject> {
     guard(&state, tenant_id, &dev, &user).await?;
-    save_response(&state, tenant_id, Some(id), input).await
+    save_response(
+        &state,
+        tenant_id,
+        Some(id),
+        input,
+        Actor::new(&user, &headers),
+    )
+    .await
 }
 
 async fn delete_handler(
@@ -307,10 +339,17 @@ async fn delete_handler(
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Extension(dev): Extension<DeviceDevSlot>,
     user: User,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Response, Reject> {
     guard(&state, tenant_id, &dev, &user).await?;
-    let got = delete(&mut *state.pg.lock().await, tenant_id, id).await;
+    let got = delete(
+        &mut *state.pg.lock().await,
+        tenant_id,
+        id,
+        Actor::new(&user, &headers),
+    )
+    .await;
     Ok(match got {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => missing(),
