@@ -95,6 +95,39 @@ async fn list_filters_and_axis() {
     assert_eq!(ids(&format!("?employee_id={e1}")).await, vec![json!(r1)]);
     assert_eq!(ids("?tenko_type=post_operation").await, vec![json!(r2)]);
     assert_eq!(ids("?status=completed").await, vec![json!(r1)]);
+    // 指示事項のある記録だけ (無い・空白だけは除く。false と省略は絞らない)
+    assert!(ids("?with_instruction=true").await.is_empty());
+    assert_eq!(ids("?with_instruction=false").await.len(), 2);
+    let ot = tenant().await;
+    let oe = employee(ot, "指示 太郎").await;
+    let mut made = Vec::new();
+    for text in ["'雪道に注意'", "'  '", "NULL"] {
+        let s = session(ot, oe, "遠隔点呼", "completed", false, None).await;
+        made.push(
+            record(
+                ot,
+                s,
+                oe,
+                "2026-10-01T09:00:00Z",
+                false,
+                &[("instruction", text)],
+            )
+            .await,
+        );
+    }
+    let got = call(
+        &app,
+        "GET",
+        "/api/tenko/records?with_instruction=true",
+        Some(ot),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(
+        (&got["total"], &got["records"][0]["id"]),
+        (&json!(1), &json!(made[0]))
+    );
     assert_eq!(
         ids("?date_from=2026-10-02T00:00:00Z").await,
         vec![json!(r2)]
