@@ -13,7 +13,7 @@ ippoan/alc-measurements-worker へ移した。Refs ippoan/rust-alc-api#680)
 
 | path | method | 中身 |
 |---|---|---|
-| `/api/tenko/records` | GET | 点呼の記録の一覧 (記録の新しい順。乗務員・種類・状態・期間で絞る) |
+| `/api/tenko/records` | GET | 点呼の記録の一覧 (記録の新しい順。乗務員・種類・状態・期間で絞る。`with_instruction=true` で指示事項のある記録だけ) |
 | `/api/tenko/records/csv` | GET | 同じ絞り込みの全件の CSV (BOM 付き。判定は点呼のセッションから) |
 | `/api/tenko/schedules` | GET・POST | 点呼の予定の一覧・作成 |
 | `/api/tenko/schedules/batch` | POST | 予定のまとめての作成 |
