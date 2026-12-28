@@ -2,6 +2,8 @@
 //!
 //! 点呼受付の PC に ESP32 (ippoan/hfp-webrtc-bridge) でつないだ携帯への着信を、画面 (alc-app) が自動で残す。
 //! ESP32 をつないでいない電話の分は、画面から手で足す。**どの口も運行管理者席の鍵・admin・ログインした運行管理者だけ** (ほかは 403。[`guard`])。
+//! 例外は、ESP32 をキオスクにつないだときの自動の書き込み 2 つ (`PUT /{id}` と、`relink` でない `history`)。**キオスクの鍵にはこの 2 つだけ**を開け、
+//! 一覧・書き直し・削除は開けない。応答に番号や名前は入らない ([`record_guard`])。
 //!
 //! - `GET /tenko/phone-calls?from=&to=&limit=` — 鳴り始めの新しい順。`{"calls": [{"id", "source", "phone_mac",
 //!   "caller_number", "caller_name", "memo", "started_at", "answered_at", "ended_at", "dev",
@@ -69,11 +71,12 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use alc_core_wasm::device_dev::DEVICE_ROLE_HEADER;
 use alc_core_wasm::{AuthUser, DeviceDevSlot, TenantId};
 use alc_worker_db::{PgClient, TxOutput};
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
@@ -1448,6 +1451,24 @@ pub(crate) async fn guard(
     }
 }
 
+/// キオスクの鍵の role (auth-worker の端末 JWT の claim と同じ値)
+const DEVICE_ROLE_KIOSK: &str = "device-kiosk";
+
+/// 自動の書き込みの口だけの判定: [`guard`] に加えて、キオスクの鍵 (role がちょうど 1 つで完全一致) も通す
+async fn record_guard(
+    state: &AppState,
+    tenant_id: Uuid,
+    dev: &DeviceDevSlot,
+    user: &User,
+    headers: &HeaderMap,
+) -> Result<(), Reject> {
+    let mut roles = headers.get_all(DEVICE_ROLE_HEADER).iter();
+    match (roles.next(), roles.next()) {
+        (Some(role), None) if role == DEVICE_ROLE_KIOSK => Ok(()),
+        _ => guard(state, tenant_id, dev, user).await,
+    }
+}
+
 fn body(input: Result<Json<CallInput>, JsonRejection>) -> Result<CallInput, Reject> {
     let Json(input) = input.map_err(|_| bad("invalid_body"))?;
     check(input).map_err(bad)
@@ -1562,10 +1583,11 @@ async fn auto_handler(
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Extension(dev): Extension<DeviceDevSlot>,
     user: User,
+    headers: HeaderMap,
     id: IdPath,
     input: CallBody,
 ) -> Result<Response, Reject> {
-    guard(&state, tenant_id, &dev, &user).await?;
+    record_guard(&state, tenant_id, &dev, &user, &headers).await?;
     let (id, input) = (path_id(id)?, body(input)?);
     if input.phone_mac.is_none() {
         return Err(bad("invalid_phone"));
@@ -1607,11 +1629,13 @@ async fn history_handler(
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Extension(dev): Extension<DeviceDevSlot>,
     user: User,
+    headers: HeaderMap,
     input: Result<Json<HistoryInput>, JsonRejection>,
 ) -> Result<Response, Reject> {
-    guard(&state, tenant_id, &dev, &user).await?;
+    record_guard(&state, tenant_id, &dev, &user, &headers).await?;
     let Json(input) = input.map_err(|_| bad("invalid_body"))?;
     if input.relink {
+        guard(&state, tenant_id, &dev, &user).await?;
         return match logged_link(&state, tenant_id, true).await {
             Some(n) => Ok(Json(json!({ "added": 0, "linked": n })).into_response()),
             None => Err(Reject(StatusCode::BAD_GATEWAY, "lineworks_unavailable")),

@@ -24,6 +24,8 @@ const DEV_SEAT: &[(&str, &str)] = &[
     ("X-Device-Dev", "1"),
 ];
 
+const KIOSK: &[(&str, &str)] = &[("X-Device-Role", "device-kiosk")];
+
 async fn send(app: &App, t: Uuid, method: &str, uri: &str, body: Option<Value>) -> Got {
     call_with(app, method, uri, Some(t), SEAT, body).await
 }
@@ -515,20 +517,14 @@ async fn rejects_bad_input_and_other_roles() {
     for (method, u, body) in [
         ("GET", CALLS, None),
         ("POST", CALLS, Some(ok.clone())),
-        ("PUT", uri.as_str(), Some(ok.clone())),
         ("PATCH", uri.as_str(), Some(ok.clone())),
         ("DELETE", uri.as_str(), None),
         ("PUT", phone.as_str(), Some(json!({ "name": "x" }))),
-        (
-            "POST",
-            history,
-            Some(json!({ "phone_mac": MAC, "calls": [] })),
-        ),
+        ("POST", history, Some(json!({ "relink": true }))),
     ] {
         let got = user(&app, t, "viewer", method, u, body.clone()).await;
         assert_eq!(got.status, 403, "{method} {u}");
-        let kiosk = [("X-Device-Role", "device-kiosk")];
-        let got = call_with(&app, method, u, Some(t), &kiosk, body).await;
+        let got = call_with(&app, method, u, Some(t), KIOSK, body).await;
         assert_eq!(got.status, 403, "{method} {u}");
     }
 
@@ -664,6 +660,34 @@ async fn rejects_bad_input_and_other_roles() {
 }
 
 /// ログインした人 (users の行。LINE WORKS の userId `lineworks_id`) で着信の一覧を引く
+/// ESP32 をつないだキオスク: 自動の 1 件と携帯の履歴を足すだけ。応答に番号・名前は無く、ほかの鍵は通らない
+#[tokio::test]
+async fn a_kiosk_only_records_calls() {
+    let app = app().await;
+    let t = tenant().await;
+    let uri = format!("{CALLS}/{}", Uuid::new_v4());
+    let history = "/api/tenko/phone-calls/history";
+    let one = json!({ "phone_mac": MAC, "started_at": at(0), "caller_number": "0300000000" });
+    let past = json!({ "phone_mac": MAC, "calls": [{ "started_at": at(30), "caller_number": "0300000001", "answered": false }] });
+
+    for (method, u, body) in [("PUT", uri.as_str(), &one), ("POST", history, &past)] {
+        let twice = [KIOSK, SEAT].concat();
+        for headers in [&[][..], &[("X-Device-Role", "device-bp-station")], &twice] {
+            let got = call_with(&app, method, u, Some(t), headers, Some(body.clone())).await;
+            assert_eq!(got.status, 403, "{method} {headers:?}");
+        }
+        let got = user(&app, t, "viewer", method, u, Some(body.clone())).await;
+        assert_eq!(got.status, 403, "{method} viewer");
+    }
+    assert!(calls(&app, t, "").await.is_empty());
+
+    let got = call_with(&app, "PUT", &uri, Some(t), KIOSK, Some(one)).await;
+    assert_eq!(got.status, 204);
+    let got = call_with(&app, "POST", history, Some(t), KIOSK, Some(past)).await;
+    assert_eq!((got.status, got.json()), (200, json!({ "added": 1 })));
+    assert_eq!(calls(&app, t, "").await.len(), 2);
+}
+
 async fn list_as(app: &App, t: Uuid, id: Uuid, role: &str) -> Got {
     let id = id.to_string();
     let h = [
@@ -1344,12 +1368,13 @@ async fn linked_named_and_dev_calls_are_not_noticed() {
     notice_member(t, notify_group(t, NOTICE_GROUP).await, "u-boss", true).await;
 
     // 社員と結び付いた人。7 日より前に足した、社員の付いていない行が残っていても知らせない
+    // (着信の時刻は固定する。今から数えると、着信のまとめのテストの期間 12/18〜12/20 に入る日がある)
     linked_employee(t, "架空 太郎", "u-a").await;
     admin()
         .await
         .execute(
             "INSERT INTO alc_api.phone_calls (tenant_id, source, caller_number, started_at, created_at) \
-             VALUES ($1, 'manual', $2, now() - interval '8 days', now() - interval '8 days')",
+             VALUES ($1, 'manual', $2, '2026-12-01T00:00:00Z', now() - interval '8 days')",
             &[&t, &A],
         )
         .await
