@@ -46,6 +46,7 @@ pub mod daily_health;
 pub mod dashboard;
 pub mod deliver;
 pub mod driver_info;
+pub mod employee_instructions;
 pub mod failures;
 pub mod filing;
 pub mod filing_archives;
@@ -142,6 +143,7 @@ pub fn router() -> Router<AppState> {
         .merge(dashboard::router())
         .merge(daily_health::router())
         .merge(driver_info::router())
+        .merge(employee_instructions::router())
         .merge(filing::router())
         .merge(filing_archives::router())
         .merge(filings::router())
