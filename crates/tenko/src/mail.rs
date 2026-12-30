@@ -1208,10 +1208,7 @@ mod tests {
                 json!({"data": {"description": description, "device_name": "本物"}}),
             );
             let (_, body) = compose(&e).unwrap();
-            assert!(
-                body.contains(&format!("\n{expected}機器: 本物\n")),
-                "{description:?}: {body}"
-            );
+            assert!(body.contains(&format!("\n{expected}機器: 本物\n")));
             // 頭が「機器: 」の行は本物の 1 行だけ
             let devices: Vec<_> = body.lines().filter(|l| l.starts_with("機器: ")).collect();
             assert_eq!(devices, ["機器: 本物"]);
