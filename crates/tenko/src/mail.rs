@@ -249,6 +249,33 @@ pub fn or_unknown(value: Option<&str>) -> String {
         .map_or_else(|| UNKNOWN.to_owned(), one_line)
 }
 
+/// 機器故障の「内容」。改行を残し、2 行以上なら「内容:」の次の行から頭に全角の空白を付けて並べる
+/// (入力された文の「機器: …」の行を、本文のほかの行と取り違えないように)。
+/// 先頭と末尾の空行は落とし、続く空行は 1 つにまとめる。無い・空なら [`UNKNOWN`]
+fn description_lines(value: Option<&str>) -> String {
+    let unified = value.unwrap_or_default().replace("\r\n", "\n");
+    let mut lines: Vec<&str> = Vec::new();
+    for line in unified.split(['\r', '\n']) {
+        if !line.trim().is_empty() {
+            lines.push(line);
+        } else if lines.last().is_some_and(|l| !l.is_empty()) {
+            lines.push("");
+        }
+    }
+    // 空行は続けて入らないので、末尾に残るのは多くて 1 つ
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    match lines[..] {
+        [] => format!("内容: {UNKNOWN}"),
+        [line] => format!("内容: {line}"),
+        _ => lines.iter().fold("内容:".to_owned(), |out, line| {
+            let indent = if line.is_empty() { "" } else { "\u{3000}" };
+            out + "\n" + indent + line
+        }),
+    }
+}
+
 /// 点呼の種類の表示 (値そのもの。無い・空なら [`UNKNOWN`])
 pub fn tenko_type_label(value: Option<&str>) -> String {
     match value.filter(|s| !s.trim().is_empty()) {
@@ -505,7 +532,7 @@ pub fn compose(event: &Event) -> Option<(String, String)> {
                 "故障の種類: {}",
                 failure_type_label(text(data, "failure_type"))
             ));
-            lines.push(format!("内容: {}", or_unknown(text(data, "description"))));
+            lines.push(description_lines(text(data, "description")));
             if let Some(device) = text(data, "device_name") {
                 lines.push(format!("機器: {}", one_line(device)));
             }
@@ -1152,11 +1179,40 @@ mod tests {
             body,
             "機器故障を記録しました。\n\n\
              故障の種類: キオスクのオフライン\n\
-             内容: 通信が 途切れた\n\
+             内容:\n\u{3000}通信が\n\u{3000}途切れた\n\
              機器: 第一営業所のキオスク\n\
              検出: 2026-12-16 10:55 (日本時間)\n\n\
              このメールは自動点呼の記録から送っています。\n"
         );
+        // 内容の改行の扱い (改行の種類・空行・1 行・ほかの行を偽る文)
+        for (description, expected) in [
+            (
+                "一\r\n二\r三",
+                "内容:\n\u{3000}一\n\u{3000}二\n\u{3000}三\n",
+            ),
+            (
+                "\r\n \n一\n\n\u{3000}\r\n\n二\n \n\n",
+                "内容:\n\u{3000}一\n\n\u{3000}二\n",
+            ),
+            ("通信が途切れた", "内容: 通信が途切れた\n"),
+            // 空行を片付けて 1 行になれば 1 行の形
+            ("\n通信が途切れた\r\n\n", "内容: 通信が途切れた\n"),
+            ("\r\n \u{3000}\n", "内容: 不明\n"),
+            (
+                "画面が消えた\n機器: 偽",
+                "内容:\n\u{3000}画面が消えた\n\u{3000}機器: 偽\n",
+            ),
+        ] {
+            let e = Event::new(
+                EQUIPMENT_FAILURE,
+                json!({"data": {"description": description, "device_name": "本物"}}),
+            );
+            let (_, body) = compose(&e).unwrap();
+            assert!(body.contains(&format!("\n{expected}機器: 本物\n")));
+            // 頭が「機器: 」の行は本物の 1 行だけ
+            let devices: Vec<_> = body.lines().filter(|l| l.starts_with("機器: ")).collect();
+            assert_eq!(devices, ["機器: 本物"]);
+        }
         // 点呼に結び付く故障は乗務員と運行管理者を載せる。機器・検出の時刻が無ければ行を出さない / payload の時刻
         let e = Event::new(
             EQUIPMENT_FAILURE,
