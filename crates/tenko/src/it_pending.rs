@@ -4,14 +4,16 @@
 //! 毎朝 06:00 (日本時間。worker の Cron Trigger [`CRON`] = 21:00 UTC、本番だけ) に、判定待ちの IT点呼・遠隔点呼 を持つテナントの
 //! notify のグループ「IT点呼通知」([`crate::mail::NOTICE_GROUP`]) のメンバーへ 1 人 1 通、判定待ちの一覧を送る ([`crate::mail::send_to_group`])。
 //!
-//! - 判定待ち = 判定が空で、点呼方法が `IT点呼` (status は問わない。管理画面の判定待ちの一覧
+//! - 判定待ち = 判定が空で、点呼方法が `IT点呼` (取消のほかは status を問わない。管理画面の判定待ちの一覧
 //!   `GET /tenko/sessions?tenko_method=IT点呼&judgment_pending=true` と同じ定義) か、`遠隔点呼` で status が `judgment_pending`
 //!   (遠隔点呼は判定待ちの段に入ったものだけ。途中のものは載せない)。一覧の各行に点呼の方法を出す
+//! - 運行管理者が取り消した IT点呼 は載せない (判定は付かない。Refs ippoan/alc-app#1340)。検知などの**中止** (同じ `cancelled` で
+//!   理由が [`ABORT_CANCEL_REASONS`]) は後から判定するので載せる
 //! - テナントは SECURITY DEFINER の関数 `list_it_tenko_pending_tenants()` (alc-migrations 217、264 で遠隔点呼を足して同じ定義)
 //!   で横断して引く
-//!   (nil のテナントの transaction)。中身はテナントの transaction で RLS 越しに読む
+//!   (nil のテナントの transaction)。関数は取消も数えるので、取消しか無いテナントも返る (読むと 0 件で送らない)。中身はテナントの transaction で RLS 越しに読む
 //! - dev端末の行は載せない (dev の軸を立てない transaction は本番の行しか見えない。文にも `is_dev = FALSE` を書く)
-//! - 0 件のテナントには送らない (関数で引いた後に判定されたなど)
+//! - 0 件のテナントには送らない (取消しか無い・関数で引いた後に判定されたなど)
 //! - 送った印は付けない (1 日 1 回の Cron に任せる)。1 つのテナントで DB が失敗しても、ログを出して次のテナントへ進む
 //!
 //! IT点呼・遠隔点呼 の着信 (判定待ちができた瞬間) の 1 通は別の経路 ([`crate::mail::IT_TENKO_PENDING`]・
@@ -30,6 +32,7 @@ use crate::mail::{
     jst_time, or_unknown, send_to_group, tenko_type_label, SharedMailer, FOOTER, NOTICE_GROUP,
     NOTICE_SUBJECT_PREFIX, UNKNOWN,
 };
+use crate::records::ja::ABORT_CANCEL_REASONS;
 use crate::LogSink;
 
 /// 毎朝のまとめの Cron (wrangler.toml の `[triggers]`。21:00 UTC = 06:00 日本時間)。worker の `scheduled` はこの式で分ける
@@ -37,10 +40,11 @@ pub const CRON: &str = "0 21 * * *";
 
 pub mod sql {
     /// 判定待ちの IT点呼・遠隔点呼 を持つテナント (全テナントの横断。SECURITY DEFINER の関数、alc-migrations 217・264。
-    /// 条件は [`PENDING`] と同じ)
+    /// 条件は [`PENDING`] から取消の除外を引いたもの)
     pub const LIST_TENANTS: &str = "SELECT t FROM alc_api.list_it_tenko_pending_tenants() AS t";
 
-    /// テナントの判定待ちの IT点呼・遠隔点呼 (古い順)。$1 tenant_id →
+    /// テナントの判定待ちの IT点呼・遠隔点呼 (古い順)。取消 (`cancelled` で理由が中止の語でない。NULL・空も取消) は外す。
+    /// $1 tenant_id / $2 中止の理由 ([`super::ABORT_CANCEL_REASONS`]) →
     /// started_at, location, tenko_type, status, 社員の名前, tenko_method
     pub const PENDING: &str = "SELECT s.started_at, s.location, s.tenko_type, s.status, \
            (SELECT e.name FROM alc_api.employees e WHERE e.id = s.employee_id AND e.tenant_id = s.tenant_id), \
@@ -49,6 +53,7 @@ pub mod sql {
          WHERE s.tenant_id = $1 \
            AND (s.tenko_method = 'IT点呼' OR (s.tenko_method = '遠隔点呼' AND s.status = 'judgment_pending')) \
            AND s.manager_judgment IS NULL \
+           AND (s.status <> 'cancelled' OR COALESCE(s.cancel_reason, '') = ANY($2::text[])) \
            AND s.is_dev = FALSE \
          ORDER BY s.started_at NULLS LAST, s.created_at, s.id";
 }
@@ -83,7 +88,13 @@ pub async fn pending(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<Pending>,
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let rows = tx
-                .query_typed(sql::PENDING, &[(&tenant_id, Type::UUID)])
+                .query_typed(
+                    sql::PENDING,
+                    &[
+                        (&tenant_id, Type::UUID),
+                        (&ABORT_CANCEL_REASONS.as_slice(), Type::TEXT_ARRAY),
+                    ],
+                )
                 .await?;
             Ok(rows
                 .iter()

@@ -45,8 +45,20 @@ async fn set_start(id: Uuid, started_at: &str, location: Option<&str>) {
         .unwrap();
 }
 
-/// 判定待ち (判定が空で、IT点呼 (status は問わない) か 遠隔点呼 の judgment_pending) を、テナントごとに 1 通にまとめて
-/// 宛先ごとに送る。判定済み・途中の遠隔点呼・ほかの点呼方法・dev端末の行は載せない。判定待ちの無いテナントには送らない
+/// 取り消し・中止の理由を入れる (superuser で)
+async fn set_cancel_reason(id: Uuid, reason: Option<&str>) {
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.tenko_sessions SET cancel_reason = $2 WHERE id = $1",
+            &[&id, &reason],
+        )
+        .await
+        .unwrap();
+}
+
+/// 判定待ち (判定が空で、IT点呼 (取消のほかは status を問わない) か 遠隔点呼 の judgment_pending) を、テナントごとに 1 通に
+/// まとめて宛先ごとに送る。取消 (理由は自由文・空文字・NULL。中止は載せる)・判定済み・途中の遠隔点呼・ほかの点呼方法・dev端末の行は載せない。判定待ちの無いテナントには送らない
 #[tokio::test]
 async fn pending_it_tenko_is_mailed_once_per_tenant() {
     let t = tenant().await;
@@ -62,9 +74,14 @@ async fn pending_it_tenko_is_mailed_once_per_tenant() {
     set_start(newer, "2026-11-17T00:30:00Z", Some("第一営業所")).await;
     let older = session(t, emp, "IT点呼", "cancelled", false, None).await;
     set_start(older, "2026-11-13T00:12:00Z", None).await;
+    set_cancel_reason(older, Some("アルコール検知")).await;
     let remote = session(t, emp, "遠隔点呼", "judgment_pending", false, None).await;
     set_start(remote, "2026-11-15T22:00:00Z", Some("第二営業所")).await;
-    // 載せないもの: 判定済み・通常点呼・途中の遠隔点呼・dev端末の行
+    // 載せないもの: 取消・判定済み・通常点呼・途中の遠隔点呼・dev端末の行
+    for reason in [Some("通話に出なかった"), Some(""), None] {
+        let withdrawn = session(t, emp, "IT点呼", "cancelled", false, None).await;
+        set_cancel_reason(withdrawn, reason).await;
+    }
     session(t, emp, "遠隔点呼", "identity_verified", false, None).await;
     let judged = session(
         t,
@@ -96,6 +113,13 @@ async fn pending_it_tenko_is_mailed_once_per_tenant() {
     session(done, demp, "IT点呼", "judgment_pending", true, None).await;
     session(done, demp, "遠隔点呼", "identity_verified", false, None).await;
 
+    // 取消しか無いテナント: 横断の関数は返すが、読むと 0 件なので送らない
+    let withdrawn = tenant().await;
+    let wg = notify_group(withdrawn, NOTICE_GROUP).await;
+    notify_member(withdrawn, wg, Some(&addr(withdrawn, "w")), true).await;
+    let wemp = employee(withdrawn, "取消 三郎").await;
+    session(withdrawn, wemp, "IT点呼", "cancelled", false, None).await;
+
     let mut pg = rt_client().await;
     let listed = tenants(&mut pg).await.unwrap();
     assert!(listed.contains(&t));
@@ -124,6 +148,7 @@ async fn pending_it_tenko_is_mailed_once_per_tenant() {
         );
     }
     assert!(mailer.sent_to(&addr(done, "d")).is_empty());
+    assert!(mailer.sent_to(&addr(withdrawn, "w")).is_empty());
     assert!(mailer.sent_to(&addr(t, "anomaly")).is_empty());
     // ログは固定の語だけ (宛先・名前・tenant_id を出さない)
     for l in logs.lock().unwrap().iter() {
