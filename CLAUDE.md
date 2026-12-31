@@ -72,7 +72,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   `list_tenko_overdue_tenants()` (migration 212。webhook の設定の有無を見ない) で引く。ログは固定の語だけ。
 - **IT点呼・遠隔点呼 の判定待ちと判定のメール** (Refs ippoan/alc-app-s3#352・ippoan/alc-app#676。宛先はグループ「IT点呼通知」):
   - 毎朝のまとめ (`it_pending.rs`): `[triggers]` の `"0 21 * * *"` (= 06:00 日本時間。`scheduled` が `it_pending::CRON` で分ける)。判定待ち =
-    判定が空で、点呼方法 `IT点呼` (status は問わない。管理画面の判定待ちの一覧と同じ) か `遠隔点呼` の `judgment_pending`・dev の行を除く。
+    判定が空で、点呼方法 `IT点呼` (取消のほかは status を問わない。管理画面の判定待ちの一覧と同じ。`cancelled` は中止 = `ABORT_CANCEL_REASONS` だけ載せる) か `遠隔点呼` の `judgment_pending`・dev の行を除く。
     各行に点呼の方法。テナントは `list_it_tenko_pending_tenants()` (migration 217、264 で遠隔点呼を足した) で引き、0 件のテナントには送らない。送った印は付けない (1 日 1 回の cron に任せる)。
   - 着信 (`mail.rs` の `it_tenko_pending`・`remote_tenko_pending`): 測定の口が判定待ちの IT点呼・遠隔点呼 ができたときに `fire` へ渡す。
     判定 (`tenko_judged`): IT点呼・遠隔点呼 の運行管理者の判定 (OK でも NG でも、可否・理由・代替措置まで)。3 つとも**メールだけ**
